@@ -259,8 +259,12 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
                   overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
                 ),
                 child: Slider(
-                  value: position.inMilliseconds.toDouble(),
-                  max: duration.inMilliseconds.toDouble(),
+                  // The position can briefly pass the duration (or the duration is 0
+                  // before loading), which would make Slider throw.
+                  value: position.inMilliseconds
+                      .clamp(0, duration.inMilliseconds > 0 ? duration.inMilliseconds : 1)
+                      .toDouble(),
+                  max: (duration.inMilliseconds > 0 ? duration.inMilliseconds : 1).toDouble(),
                   onChanged: (value) {
                     _videoController!.seekTo(Duration(milliseconds: value.toInt()));
                   },

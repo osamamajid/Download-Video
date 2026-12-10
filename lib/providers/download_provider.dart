@@ -99,12 +99,12 @@ class DownloadProvider extends ChangeNotifier {
       );
 
       if (response.statusCode != 200) {
+        String message = 'فشل في جلب معلومات الفيديو';
         try {
           final data = jsonDecode(response.body);
-          throw Exception(data['error'] ?? 'فشل في جلب معلومات الفيديو');
-        } catch (e) {
-          throw Exception('فشل في جلب معلومات الفيديو');
-        }
+          if (data is Map && data['error'] is String) message = data['error'];
+        } catch (_) {}
+        throw Exception(message);
       }
 
       final data = jsonDecode(response.body) as Map<String, dynamic>;

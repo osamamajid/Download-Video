@@ -1,3 +1,6 @@
+// Stop @distube/ytdl-core from dumping *-player-script.js debug files into the working folder.
+process.env.YTDL_NO_DEBUG_FILE = process.env.YTDL_NO_DEBUG_FILE || '1';
+
 const express = require('express');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
@@ -6,17 +9,9 @@ const fs = require('fs-extra');
 const path = require('path');
 const crypto = require('crypto');
 const ytdl = require('@distube/ytdl-core');
-const ffmpeg = require('fluent-ffmpeg');
 const ffmpegPath = require('ffmpeg-static');
 const YTDlpWrap = require('yt-dlp-wrap').default;
 const ytDlpWrap = new YTDlpWrap();
-const { exec } = require('child_process');
-const { promisify } = require('util');
-
-const execAsync = promisify(exec);
-
-// Set ffmpeg path
-ffmpeg.setFfmpegPath(ffmpegPath);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -74,7 +69,6 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 app.use(express.json());
-app.use(express.static('public'));
 
 // Helper for standardized error responses
 function sendError(res, statusCode, messageAr, messageEn, detail = null) {
@@ -126,6 +120,7 @@ async function getVideoInfoWithYtDlp(url) {
       '--dump-json',
       '--no-warnings',
       '--force-ipv4',
+      '--',
       url
     ]);
     const info = JSON.parse(stdout);
@@ -235,25 +230,107 @@ app.post('/api/video/info', apiLimiter, async (req, res) => {
   }
 });
 
-// Download video using yt-dlp
-async function downloadWithYtDlp(url, outputPath, quality = 'best') {
-  try {
-    await ytDlpWrap.execPromise([
-      '-f', quality,
-      '-o', outputPath,
+// Run yt-dlp without a shell and report real progress (0-100) as it downloads.
+function runYtDlp(args, onProgress) {
+  return new Promise((resolve, reject) => {
+    // Shared flags go first: everything after the '--' in args is read as a URL.
+    const proc = ytDlpWrap.exec([
+      '--ffmpeg-location', ffmpegPath,
       '--no-warnings',
       '--force-ipv4',
-      url
+      '--newline',
+      ...args,
     ]);
-    return true;
+    proc.on('progress', (p) => {
+      if (onProgress && Number.isFinite(p.percent)) onProgress(p.percent);
+    });
+    proc.on('error', reject);
+    proc.on('close', resolve);
+  });
+}
+
+// yt-dlp picks the final extension (after merging or converting), so look for
+// the file by the unique prefix we gave it instead of guessing its name.
+function findOutput(dir, prefix) {
+  const match = fs.readdirSync(dir).find(
+    (f) => f.startsWith(prefix + '.') && !f.endsWith('.part') && !f.endsWith('.ytdl')
+  );
+  return match ? path.join(dir, match) : null;
+}
+
+// Keep letters from any language (Arabic titles used to become all underscores).
+function safeTitle(title, fallback) {
+  const cleaned = String(title || '')
+    .replace(/[^\p{L}\p{N}]+/gu, '_')
+    .replace(/^_+|_+$/g, '')
+    .substring(0, 100);
+  return cleaned || fallback;
+}
+
+async function fetchTitle(url, platform) {
+  try {
+    if (platform === 'youtube' && ytdl.validateURL(url)) {
+      const info = await ytdl.getInfo(url);
+      return info.videoDetails.title;
+    }
+    const info = await getVideoInfoWithYtDlp(url);
+    return info.title;
   } catch (error) {
-    logger.error('yt-dlp download error:', error);
-    throw error;
+    logger.error(`Error getting title: ${error.message}`);
+    return null;
   }
 }
 
+const VIDEO_CONTAINERS = ['mp4', 'webm', 'mkv'];
+
+function startBackgroundDownload({ url, platform, kind, buildArgs }) {
+  const downloadId = crypto.randomUUID();
+  downloadsProgress.set(downloadId, { progress: 0, status: 'starting', platform });
+  logger.info(`Starting ${kind} download: ${downloadId} for ${url}`);
+
+  (async () => {
+    const dir = kind === 'video' ? VIDEOS_DIR : AUDIOS_DIR;
+    const prefix = `${safeTitle(await fetchTitle(url, platform), kind)}_${Date.now()}`;
+    const template = path.join(dir, `${prefix}.%(ext)s`);
+    try {
+      downloadsProgress.set(downloadId, { progress: 0, status: 'downloading', platform });
+      await runYtDlp(buildArgs(template), (percent) => {
+        // Leave the last 5% for merging / converting.
+        downloadsProgress.set(downloadId, {
+          progress: Math.min(95, Math.round(percent)),
+          status: 'downloading',
+          platform,
+        });
+      });
+      const outputPath = findOutput(dir, prefix);
+      if (!outputPath) throw new Error('yt-dlp finished but no output file was found');
+      const folder = kind === 'video' ? 'videos' : 'audios';
+      downloadsProgress.set(downloadId, {
+        progress: 100,
+        status: 'finished',
+        file: path.basename(outputPath),
+        path: `/downloads/${folder}/${path.basename(outputPath)}`,
+        size: fs.statSync(outputPath).size,
+        platform,
+      });
+    } catch (error) {
+      logger.error(`Download error for ${downloadId}: ${error.message}`);
+      downloadsProgress.set(downloadId, {
+        status: 'error',
+        error: kind === 'video' ? 'فشل في تحميل الفيديو' : 'فشل في تحميل الصوت',
+        errorEn: error.message,
+        platform,
+      });
+    }
+    // Forget the entry after an hour even if nobody polls it.
+    setTimeout(() => downloadsProgress.delete(downloadId), 60 * 60 * 1000);
+  })();
+
+  return downloadId;
+}
+
 // Download video
-app.post('/api/video/download', downloadLimiter, async (req, res) => {
+app.post('/api/video/download', downloadLimiter, (req, res) => {
   const { url, quality, format } = req.body;
 
   if (!url) {
@@ -265,66 +342,26 @@ app.post('/api/video/download', downloadLimiter, async (req, res) => {
     return sendError(res, 400, 'هذا الرابط غير مدعوم أو غير صالح', 'This URL is not supported or invalid');
   }
 
-  const downloadId = crypto.randomUUID();
-  downloadsProgress.set(downloadId, { progress: 0, status: 'starting', platform });
+  // The container comes from the client and ends up in a file name: only allow known values.
+  const container = VIDEO_CONTAINERS.includes(format) ? format : 'mp4';
+  const qualityParam = typeof quality === 'string' && quality ? String(quality) : 'best';
 
-  logger.info(`Starting download: ${downloadId} for ${url}`);
+  const downloadId = startBackgroundDownload({
+    url,
+    platform,
+    kind: 'video',
+    buildArgs: (template) => [
+      '-f', qualityParam,
+      '--merge-output-format', container,
+      '-o', template,
+      '--', url,
+    ],
+  });
   res.json({ downloadId });
-
-  // Start download in background
-  (async () => {
-    try {
-      let title = 'video';
-      let outputPath;
-
-      // Get video title first
-      try {
-        if (platform === 'youtube' && ytdl.validateURL(url)) {
-          const info = await ytdl.getInfo(url);
-          title = info.videoDetails.title.replace(/[^a-z0-9]/gi, '_').substring(0, 100);
-        } else {
-          const info = await getVideoInfoWithYtDlp(url);
-          title = info.title.replace(/[^a-z0-9]/gi, '_').substring(0, 100);
-        }
-      } catch (error) {
-        logger.error('Error getting title:', error);
-      }
-
-      const timestamp = Date.now();
-      const ext = format || 'mp4';
-      outputPath = path.join(VIDEOS_DIR, `${title}_${timestamp}.${ext}`);
-
-      // Use yt-dlp for all platforms as it is more reliable than ytdl-core
-      try {
-        const qualityParam = quality || 'best';
-        downloadsProgress.set(downloadId, { progress: 10, status: 'downloading', platform });
-        await downloadWithYtDlp(url, outputPath, qualityParam);
-        
-        if (fs.existsSync(outputPath)) {
-          downloadsProgress.set(downloadId, {
-            progress: 100,
-            status: 'finished',
-            file: path.basename(outputPath),
-            path: `/downloads/videos/${path.basename(outputPath)}`,
-            size: fs.statSync(outputPath).size,
-            platform
-          });
-        } else {
-          downloadsProgress.set(downloadId, { status: 'error', error: 'فشل في تحميل الفيديو', platform });
-        }
-      } catch (error) {
-        logger.error(`Download error for ${downloadId}: ${error.message}`);
-        downloadsProgress.set(downloadId, { status: 'error', error: error.message, platform });
-      }
-    } catch (error) {
-      logger.error(`Error in background download ${downloadId}: ${error.message}`);
-      downloadsProgress.set(downloadId, { status: 'error', error: error.message, platform });
-    }
-  })();
 });
 
 // Download audio only
-app.post('/api/audio/download', downloadLimiter, async (req, res) => {
+app.post('/api/audio/download', downloadLimiter, (req, res) => {
   const { url } = req.body;
 
   if (!url) {
@@ -336,139 +373,29 @@ app.post('/api/audio/download', downloadLimiter, async (req, res) => {
     return sendError(res, 400, 'هذا الرابط غير مدعوم أو غير صالح', 'This URL is not supported or invalid');
   }
 
-  const downloadId = crypto.randomUUID();
-  downloadsProgress.set(downloadId, { progress: 0, status: 'starting', platform });
-
-  logger.info(`Starting audio download: ${downloadId} for ${url}`);
+  const downloadId = startBackgroundDownload({
+    url,
+    platform,
+    kind: 'audio',
+    buildArgs: (template) => [
+      '-f', 'bestaudio/best',
+      '-x',
+      '--audio-format', 'mp3',
+      '--audio-quality', '128K',
+      '-o', template,
+      '--', url,
+    ],
+  });
   res.json({ downloadId });
-
-  // Start download in background
-  (async () => {
-    try {
-      let title = 'audio';
-      const timestamp = Date.now();
-      const outputPath = path.join(AUDIOS_DIR, `${title}_${timestamp}.mp3`);
-      const tempPath = path.join(AUDIOS_DIR, `temp_${timestamp}.m4a`);
-
-      // Get title
-      try {
-        if (platform === 'youtube' && ytdl.validateURL(url)) {
-          const info = await ytdl.getInfo(url);
-          title = info.videoDetails.title.replace(/[^a-z0-9]/gi, '_').substring(0, 100);
-        } else {
-          const info = await getVideoInfoWithYtDlp(url);
-          title = info.title.replace(/[^a-z0-9]/gi, '_').substring(0, 100);
-        }
-      } catch (error) {
-        logger.error('Error getting title:', error);
-      }
-
-      // Use yt-dlp for audio (works for all platforms)
-      try {
-        const finalOutputPath = path.join(AUDIOS_DIR, `${title}_${timestamp}.mp3`);
-        downloadsProgress.set(downloadId, { progress: 10, status: 'downloading', platform });
-
-        await ytDlpWrap.execPromise([
-          '-f', 'bestaudio',
-          '-x',
-          '--audio-format', 'mp3',
-          '-o', finalOutputPath,
-          '--no-warnings',
-          '--force-ipv4',
-          url
-        ]);
-
-        if (fs.existsSync(finalOutputPath)) {
-          downloadsProgress.set(downloadId, {
-            progress: 100,
-            status: 'finished',
-            file: path.basename(finalOutputPath),
-            path: `/downloads/audios/${path.basename(finalOutputPath)}`,
-            size: fs.statSync(finalOutputPath).size,
-            platform
-          });
-          return;
-        } else {
-          // Try alternative format
-          await ytDlpWrap.execPromise([
-            '-f', 'bestaudio',
-            '-x',
-            '--audio-format', 'm4a',
-            '-o', tempPath,
-            '--no-warnings',
-            '--force-ipv4',
-            url
-          ]);
-          
-          if (fs.existsSync(tempPath)) {
-            // Convert to MP3 using ffmpeg
-            ffmpeg(tempPath)
-              .toFormat('mp3')
-              .audioBitrate(128)
-              .on('end', () => {
-                try {
-                  fs.removeSync(tempPath);
-                  if (fs.existsSync(outputPath)) {
-                    downloadsProgress.set(downloadId, {
-                      progress: 100,
-                      status: 'finished',
-                      file: path.basename(outputPath),
-                      path: `/downloads/audios/${path.basename(outputPath)}`,
-                      size: fs.statSync(outputPath).size,
-                      platform
-                    });
-                  }
-                } catch (err) {
-                  logger.error('Error cleaning up temp file:', err);
-                }
-              })
-              .on('error', (err) => {
-                logger.error('FFmpeg error:', err);
-                if (fs.existsSync(tempPath)) {
-                  const fallbackPath = outputPath.replace('.mp3', '.m4a');
-                  fs.moveSync(tempPath, fallbackPath);
-                  downloadsProgress.set(downloadId, {
-                    progress: 100,
-                    status: 'finished',
-                    file: path.basename(fallbackPath),
-                    path: `/downloads/audios/${path.basename(fallbackPath)}`,
-                    size: fs.statSync(fallbackPath).size,
-                    platform
-                  });
-                }
-              })
-              .save(outputPath);
-            return;
-          }
-        }
-      } catch (error) {
-        logger.error('Audio download error:', error);
-      }
-
-      // yt-dlp fallback failed or already tried
-      const currentStatus = downloadsProgress.get(downloadId);
-      if (currentStatus && currentStatus.status !== 'finished') {
-        downloadsProgress.set(downloadId, { status: 'error', error: 'فشل في تحميل الصوت', platform });
-      }
-    } catch (error) {
-      logger.error(`Error in background audio download ${downloadId}: ${error.message}`);
-      downloadsProgress.set(downloadId, { status: 'error', error: error.message, platform });
-    }
-  })();
 });
 
 // Get download progress
 app.get('/api/progress/:id', (req, res) => {
-  const { id } = req.params;
-  const progress = downloadsProgress.get(id);
+  const progress = downloadsProgress.get(req.params.id);
   if (progress) {
     res.json(progress);
-    // If finished or error, we might want to remove it after some time
-    if (progress.status === 'finished' || progress.status === 'error') {
-      setTimeout(() => downloadsProgress.delete(id), 60000);
-    }
   } else {
-    res.status(404).json({ error: 'Download not found' });
+    res.status(404).json({ error: 'لم يتم العثور على التحميل', errorEn: 'Download not found' });
   }
 });
 
@@ -514,7 +441,14 @@ app.get('/api/files', async (req, res) => {
 app.delete('/api/files/:type/:filename', async (req, res) => {
   try {
     const { type, filename } = req.params;
+    if (type !== 'video' && type !== 'audio') {
+      return res.status(400).json({ error: 'نوع غير صالح', errorEn: 'Invalid type' });
+    }
     const dir = type === 'video' ? VIDEOS_DIR : AUDIOS_DIR;
+    // Only a bare file name inside the folder: no "../" or sub-paths.
+    if (filename !== path.basename(filename) || filename.startsWith('.')) {
+      return res.status(400).json({ error: 'اسم ملف غير صالح', errorEn: 'Invalid file name' });
+    }
     const filePath = path.join(dir, filename);
 
     if (fs.existsSync(filePath)) {
