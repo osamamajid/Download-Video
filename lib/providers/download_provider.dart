@@ -72,6 +72,9 @@ class DownloadProvider extends ChangeNotifier {
   bool loadingInfo = false;
   bool downloading = false;
   double progress = 0;
+
+  /// 'starting' | 'downloading' | 'processing' while a download runs.
+  String? downloadStage;
   String? error;
 
   VideoInfo? currentVideo;
@@ -168,65 +171,122 @@ class DownloadProvider extends ChangeNotifier {
   Future<void> downloadVideo({
     required String url,
     required String qualityOrItag,
+  }) {
+    return _runDownload(
+      endpoint: '/api/video/download',
+      body: {'url': url, 'quality': qualityOrItag},
+      failureMessage: 'فشل تحميل الفيديو',
+    );
+  }
+
+  Future<void> downloadAudio({required String url}) {
+    return _runDownload(
+      endpoint: '/api/audio/download',
+      body: {'url': url},
+      failureMessage: 'فشل تحميل الصوت',
+    );
+  }
+
+  /// Starts a download job on the server, then polls it for progress
+  /// until it is done or fails.
+  Future<void> _runDownload({
+    required String endpoint,
+    required Map<String, dynamic> body,
+    required String failureMessage,
   }) async {
+    if (downloading) return;
     await _ensurePermissions();
     downloading = true;
     progress = 0;
+    downloadStage = 'starting';
     error = null;
     notifyListeners();
 
     try {
       final response = await http.post(
-        Uri.parse('$baseUrl/api/video/download'),
+        Uri.parse('$baseUrl$endpoint'),
         headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'url': url,
-          'quality': qualityOrItag,
-        }),
+        body: jsonEncode(body),
       );
 
-      if (response.statusCode != 200) {
-        throw Exception('فشل تحميل الفيديو');
+      if (response.statusCode != 200 && response.statusCode != 202) {
+        throw Exception(_serverError(response.body) ?? failureMessage);
       }
 
+      final jobId =
+          (jsonDecode(response.body) as Map<String, dynamic>)['jobId'];
+      if (jobId is! String) {
+        throw Exception(failureMessage);
+      }
+
+      await _pollJob(jobId, failureMessage);
       await refreshFiles();
     } catch (e) {
       error = e.toString();
     } finally {
       downloading = false;
       progress = 0;
+      downloadStage = null;
       notifyListeners();
     }
   }
 
-  Future<void> downloadAudio({required String url}) async {
-    await _ensurePermissions();
-    downloading = true;
-    progress = 0;
-    error = null;
-    notifyListeners();
+  Future<void> _pollJob(String jobId, String failureMessage) async {
+    const interval = Duration(milliseconds: 800);
+    const maxConsecutiveFailures = 10;
+    var failures = 0;
 
-    try {
-      final response = await http.post(
-        Uri.parse('$baseUrl/api/audio/download'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'url': url,
-        }),
-      );
+    while (true) {
+      await Future.delayed(interval);
 
-      if (response.statusCode != 200) {
-        throw Exception('فشل تحميل الصوت');
+      http.Response response;
+      try {
+        response = await http
+            .get(Uri.parse('$baseUrl/api/jobs/$jobId'))
+            .timeout(const Duration(seconds: 10));
+      } catch (_) {
+        // Network hiccup: keep polling, give up after several in a row.
+        if (++failures >= maxConsecutiveFailures) rethrow;
+        continue;
       }
 
-      await refreshFiles();
-    } catch (e) {
-      error = e.toString();
-    } finally {
-      downloading = false;
-      progress = 0;
+      if (response.statusCode == 404) {
+        // The server restarted or forgot the job.
+        throw Exception(failureMessage);
+      }
+      if (response.statusCode != 200) {
+        if (++failures >= maxConsecutiveFailures) {
+          throw Exception(failureMessage);
+        }
+        continue;
+      }
+      failures = 0;
+
+      final job = jsonDecode(response.body) as Map<String, dynamic>;
+      final status = job['status'] as String? ?? 'downloading';
+      final value = (job['progress'] as num?)?.toDouble() ?? 0;
+
+      if (status == 'done') {
+        progress = 1;
+        notifyListeners();
+        return;
+      }
+      if (status == 'error') {
+        throw Exception(job['error'] ?? failureMessage);
+      }
+
+      progress = value.clamp(0.0, 1.0);
+      downloadStage = status;
       notifyListeners();
     }
+  }
+
+  String? _serverError(String body) {
+    try {
+      final data = jsonDecode(body);
+      if (data is Map && data['error'] is String) return data['error'];
+    } catch (_) {}
+    return null;
   }
 
   Future<void> deleteFile(DownloadedFile file) async {
