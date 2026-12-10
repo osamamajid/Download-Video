@@ -488,12 +488,17 @@ class _HomeScreenState extends State<HomeScreen> {
                                     const SizedBox(width: 16),
                                     Expanded(
                                       child: Text(
-                                        'جاري التحميل...',
+                                        switch (provider.downloadStage) {
+                                          'processing' => 'جاري المعالجة...',
+                                          'downloading' => 'جاري التحميل...',
+                                          _ => 'جاري التحضير...',
+                                        },
                                         style: theme.textTheme.titleMedium?.copyWith(
                                           fontWeight: FontWeight.bold,
                                         ),
                                       ),
                                     ),
+                                    if (provider.downloadStage == 'downloading')
                                     Text(
                                       '${(provider.progress * 100).toStringAsFixed(0)}%',
                                       style: theme.textTheme.titleMedium?.copyWith(
@@ -504,14 +509,27 @@ class _HomeScreenState extends State<HomeScreen> {
                                   ],
                                 ),
                                 const SizedBox(height: 12),
-                                LinearPercentIndicator(
-                                  lineHeight: 8,
-                                  percent: provider.progress.clamp(0, 1),
-                                  backgroundColor: Colors.grey.shade200,
-                                  progressColor: theme.colorScheme.primary,
-                                  barRadius: const Radius.circular(4),
-                                  animation: true,
-                                ),
+                                if (provider.downloadStage == 'downloading')
+                                  LinearPercentIndicator(
+                                    lineHeight: 8,
+                                    percent: provider.progress.clamp(0, 1),
+                                    backgroundColor: Colors.grey.shade200,
+                                    progressColor: theme.colorScheme.primary,
+                                    barRadius: const Radius.circular(4),
+                                    animation: true,
+                                    animationDuration: 600,
+                                    animateFromLastPercent: true,
+                                  )
+                                else
+                                  // Size unknown yet, or converting after the download
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: LinearProgressIndicator(
+                                      minHeight: 8,
+                                      backgroundColor: Colors.grey.shade200,
+                                      color: theme.colorScheme.primary,
+                                    ),
+                                  ),
                               ],
                             ),
                           ),

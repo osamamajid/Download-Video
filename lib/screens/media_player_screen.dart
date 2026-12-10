@@ -30,10 +30,13 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
       final provider = context.read<DownloadProvider>();
       final fileUrl = '${provider.baseUrl}${widget.file.urlPath}';
 
-      if (widget.file.type == 'video') {
-        _videoController = VideoPlayerController.networkUrl(Uri.parse(fileUrl));
-        await _videoController!.initialize();
+      // video_player plays audio-only files too (mp3, m4a), so the same
+      // controller drives both; audio just gets its own controls below.
+      _videoController = VideoPlayerController.networkUrl(Uri.parse(fileUrl));
+      await _videoController!.initialize();
+      if (!mounted) return;
 
+      if (widget.file.type == 'video') {
         _chewieController = ChewieController(
           videoPlayerController: _videoController!,
           autoPlay: false,
@@ -49,17 +52,17 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
             bufferedColor: Colors.grey.shade300,
           ),
         );
-
-        if (mounted) {
-          setState(() {
-            _isInitialized = true;
-          });
-        }
       }
-    } catch (e) {
+
       setState(() {
-        _error = 'فشل في تحميل الملف: $e';
+        _isInitialized = true;
       });
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = 'فشل في تحميل الملف: $e';
+        });
+      }
     }
   }
 
@@ -221,15 +224,133 @@ class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
             overflow: TextOverflow.ellipsis,
           ),
           const SizedBox(height: 24),
-          const Text(
-            'مشغل الصوت قيد التطوير',
-            style: TextStyle(
-              color: Colors.white70,
-              fontSize: 16,
-            ),
-          ),
+          _buildAudioControls(theme),
         ],
       ),
     );
+  }
+
+  Widget _buildAudioControls(ThemeData theme) {
+    final controller = _videoController!;
+
+    return ValueListenableBuilder<VideoPlayerValue>(
+      valueListenable: controller,
+      builder: (context, value, _) {
+        final duration = value.duration;
+        final position =
+            value.position > duration ? duration : value.position;
+        final maxMs = duration.inMilliseconds.toDouble();
+        final finished =
+            duration > Duration.zero && position >= duration && !value.isPlaying;
+
+        return Column(
+          children: [
+            // Time labels stay left-to-right even in the Arabic layout
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: Column(
+                children: [
+                  SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      activeTrackColor: theme.colorScheme.primary,
+                      inactiveTrackColor: Colors.white24,
+                      thumbColor: Colors.white,
+                      overlayColor:
+                          theme.colorScheme.primary.withOpacity(0.2),
+                    ),
+                    child: Slider(
+                      min: 0,
+                      max: maxMs > 0 ? maxMs : 1,
+                      value: maxMs > 0
+                          ? position.inMilliseconds.toDouble().clamp(0, maxMs)
+                          : 0,
+                      onChanged: maxMs > 0
+                          ? (v) => controller
+                              .seekTo(Duration(milliseconds: v.round()))
+                          : null,
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          _formatDuration(position),
+                          style: const TextStyle(color: Colors.white70),
+                        ),
+                        Text(
+                          _formatDuration(duration),
+                          style: const TextStyle(color: Colors.white70),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      IconButton(
+                        iconSize: 36,
+                        color: Colors.white,
+                        tooltip: 'رجوع 10 ثوانٍ',
+                        icon: const Icon(Icons.replay_10_rounded),
+                        onPressed: () => controller.seekTo(
+                          position - const Duration(seconds: 10),
+                        ),
+                      ),
+                      const SizedBox(width: 16),
+                      Container(
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: theme.colorScheme.primary,
+                        ),
+                        child: IconButton(
+                          iconSize: 48,
+                          color: Colors.white,
+                          tooltip: value.isPlaying ? 'إيقاف مؤقت' : 'تشغيل',
+                          icon: Icon(
+                            value.isPlaying
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded,
+                          ),
+                          onPressed: () async {
+                            if (value.isPlaying) {
+                              await controller.pause();
+                            } else {
+                              if (finished) {
+                                await controller.seekTo(Duration.zero);
+                              }
+                              await controller.play();
+                            }
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 16),
+                      IconButton(
+                        iconSize: 36,
+                        color: Colors.white,
+                        tooltip: 'تقديم 10 ثوانٍ',
+                        icon: const Icon(Icons.forward_10_rounded),
+                        onPressed: () => controller.seekTo(
+                          position + const Duration(seconds: 10),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  String _formatDuration(Duration d) {
+    final hours = d.inHours;
+    final minutes = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final seconds = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return hours > 0 ? '$hours:$minutes:$seconds' : '$minutes:$seconds';
   }
 }
