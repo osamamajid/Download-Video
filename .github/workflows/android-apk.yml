@@ -1,0 +1,59 @@
+# Builds the Android APK on GitHub, because building it needs the Android SDK.
+# The APK and the build log go to a draft release: drafts are visible only to
+# people who can push to this repository.
+name: Android APK
+
+on:
+  push:
+    branches: ['claude/project-thread-uvvy28']
+    paths-ignore: ['backend/**', '**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+      - name: Test and build
+        shell: bash
+        run: |
+          set -o pipefail
+          {
+            flutter pub get &&
+            flutter test &&
+            flutter build apk --release
+          } 2>&1 | tee build.log
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: video-downloader-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+      - name: Draft release with the APK and the build log
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          short=${GITHUB_SHA::7}
+          files=(build.log)
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          if [ -f "$apk" ]; then
+            cp "$apk" "video-downloader-$short.apk"
+            files+=("video-downloader-$short.apk")
+          fi
+          gh release create "apk-$short" --draft --target "$GITHUB_SHA" \
+            --title "APK $short (${{ job.status }})" \
+            --notes "Built from $GITHUB_SHA on ${GITHUB_REF_NAME}." "${files[@]}"
