@@ -378,6 +378,13 @@ app.post('/api/tools/sticker', toolRoute(tools.startSticker));
 if (require.main === module) {
   app.listen(PORT, async () => {
     console.log(`Server running on http://localhost:${PORT}`);
+    const lan = Object.values(require('os').networkInterfaces()).flat()
+      .filter((a) => a && a.family === 'IPv4' && !a.internal)
+      .map((a) => `http://${a.address}:${PORT}`);
+    if (lan.length) {
+      console.log('On your phone (same Wi-Fi), put this in Settings > Server address:');
+      lan.forEach((u) => console.log(`  ${u}`));
+    }
     try {
       console.log(`yt-dlp ${await yt.ensureYtDlp()}: YouTube, Facebook, Instagram, TikTok, X and 1000+ other sites`);
     } catch (error) {
