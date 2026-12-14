@@ -4,10 +4,56 @@ const fs = require('fs-extra');
 const path = require('path');
 const ytdl = require('@distube/ytdl-core');
 const ffmpeg = require('fluent-ffmpeg');
-const { exec } = require('child_process');
+const { execFile } = require('child_process');
 const { promisify } = require('util');
 
-const execAsync = promisify(exec);
+// execFile runs the program directly, without a shell, so nothing in the
+// arguments (URLs, format strings, paths) can be interpreted as shell syntax.
+const execFileAsync = promisify(execFile);
+const YTDLP_MAX_BUFFER = 64 * 1024 * 1024; // --dump-json output can be large
+
+function runYtDlp(args) {
+  return execFileAsync('yt-dlp', args, { maxBuffer: YTDLP_MAX_BUFFER });
+}
+
+async function ensureYtDlpInstalled(message) {
+  try {
+    await runYtDlp(['--version']);
+  } catch {
+    throw new Error(message);
+  }
+}
+
+// Accept only absolute http(s) URLs. Returns the normalized URL string or null.
+function validateUrl(input) {
+  if (typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (trimmed.length === 0 || trimmed.length > 2048) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (!parsed.hostname) return null;
+  return parsed.toString();
+}
+
+// yt-dlp format selector, e.g. "best", "137", "bestvideo+bestaudio/best", "best[height<=720]".
+const QUALITY_PATTERN = /^[A-Za-z0-9_+\-/[\]<>=!?*.:,()]{1,100}$/;
+function validateQuality(input) {
+  if (input === undefined || input === null || input === '') return 'best';
+  const value = String(input);
+  return QUALITY_PATTERN.test(value) ? value : null;
+}
+
+// File extension for the saved video, e.g. "mp4", "webm", "mkv".
+function validateExtension(input) {
+  if (input === undefined || input === null || input === '') return 'mp4';
+  const value = String(input).toLowerCase();
+  return /^[a-z0-9]{1,5}$/.test(value) ? value : null;
+}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -52,15 +98,10 @@ function detectPlatform(url) {
 // Get video info using yt-dlp (for all platforms)
 async function getVideoInfoWithYtDlp(url) {
   try {
-    // Check if yt-dlp is installed
-    try {
-      await execAsync('yt-dlp --version');
-    } catch {
-      throw new Error('yt-dlp غير مثبت. يرجى تثبيته من https://github.com/yt-dlp/yt-dlp');
-    }
+    await ensureYtDlpInstalled('yt-dlp غير مثبت. يرجى تثبيته من https://github.com/yt-dlp/yt-dlp');
 
-    const command = `yt-dlp --dump-json --no-warnings "${url}"`;
-    const { stdout } = await execAsync(command);
+    // "--" ends option parsing so the URL can never be read as a yt-dlp option.
+    const { stdout } = await runYtDlp(['--dump-json', '--no-warnings', '--', url]);
     const info = JSON.parse(stdout);
 
     const formats = [];
@@ -104,10 +145,12 @@ async function getVideoInfoWithYtDlp(url) {
 // Get video info
 app.post('/api/video/info', async (req, res) => {
   try {
-    const { url } = req.body;
-    
-    if (!url) {
+    if (!req.body || !req.body.url) {
       return res.status(400).json({ error: 'URL is required' });
+    }
+    const url = validateUrl(req.body.url);
+    if (!url) {
+      return res.status(400).json({ error: 'Invalid URL: only http and https links are allowed' });
     }
 
     const platform = detectPlatform(url);
@@ -168,23 +211,9 @@ app.post('/api/video/info', async (req, res) => {
 // Download video using yt-dlp
 async function downloadWithYtDlp(url, outputPath, quality = 'best') {
   try {
-    // Check if yt-dlp is installed
-    try {
-      await execAsync('yt-dlp --version');
-    } catch {
-      throw new Error('yt-dlp غير مثبت');
-    }
+    await ensureYtDlpInstalled('yt-dlp غير مثبت');
 
-    let command = `yt-dlp -f "${quality}" -o "${outputPath}" --no-warnings "${url}"`;
-    
-    // If quality is an itag, use it directly
-    if (quality === 'best' || quality === 'worst') {
-      command = `yt-dlp -f "${quality}" -o "${outputPath}" --no-warnings "${url}"`;
-    } else {
-      command = `yt-dlp -f "${quality}" -o "${outputPath}" --no-warnings "${url}"`;
-    }
-
-    await execAsync(command);
+    await runYtDlp(['-f', quality, '-o', outputPath, '--no-warnings', '--', url]);
     return true;
   } catch (error) {
     console.error('yt-dlp download error:', error);
@@ -195,10 +224,21 @@ async function downloadWithYtDlp(url, outputPath, quality = 'best') {
 // Download video
 app.post('/api/video/download', async (req, res) => {
   try {
-    const { url, quality, format } = req.body;
-    
-    if (!url) {
+    if (!req.body || !req.body.url) {
       return res.status(400).json({ error: 'URL is required' });
+    }
+    const url = validateUrl(req.body.url);
+    if (!url) {
+      return res.status(400).json({ error: 'Invalid URL: only http and https links are allowed' });
+    }
+    const quality = req.body.quality;
+    const qualityParam = validateQuality(quality);
+    if (!qualityParam) {
+      return res.status(400).json({ error: 'Invalid quality' });
+    }
+    const ext = validateExtension(req.body.format);
+    if (!ext) {
+      return res.status(400).json({ error: 'Invalid format' });
     }
 
     const platform = detectPlatform(url);
@@ -219,7 +259,6 @@ app.post('/api/video/download', async (req, res) => {
     }
 
     const timestamp = Date.now();
-    const ext = format || 'mp4';
     outputPath = path.join(VIDEOS_DIR, `${title}_${timestamp}.${ext}`);
 
     // Download based on platform
@@ -313,7 +352,6 @@ app.post('/api/video/download', async (req, res) => {
 
     // Use yt-dlp for all platforms (including YouTube fallback)
     try {
-      const qualityParam = quality || 'best';
       await downloadWithYtDlp(url, outputPath, qualityParam);
       
       if (fs.existsSync(outputPath)) {
@@ -340,10 +378,12 @@ app.post('/api/video/download', async (req, res) => {
 // Download audio only
 app.post('/api/audio/download', async (req, res) => {
   try {
-    const { url } = req.body;
-    
-    if (!url) {
+    if (!req.body || !req.body.url) {
       return res.status(400).json({ error: 'URL is required' });
+    }
+    const url = validateUrl(req.body.url);
+    if (!url) {
+      return res.status(400).json({ error: 'Invalid URL: only http and https links are allowed' });
     }
 
     const platform = detectPlatform(url);
@@ -368,9 +408,7 @@ app.post('/api/audio/download', async (req, res) => {
     // Use yt-dlp for audio (works for all platforms)
     try {
       const finalOutputPath = path.join(AUDIOS_DIR, `${title}_${timestamp}.mp3`);
-      const command = `yt-dlp -f "bestaudio" -x --audio-format mp3 -o "${finalOutputPath}" --no-warnings "${url}"`;
-      
-      await execAsync(command);
+      await runYtDlp(['-f', 'bestaudio', '-x', '--audio-format', 'mp3', '-o', finalOutputPath, '--no-warnings', '--', url]);
       
       if (fs.existsSync(finalOutputPath)) {
         res.json({
@@ -381,8 +419,7 @@ app.post('/api/audio/download', async (req, res) => {
         });
       } else {
         // Try alternative format
-        const altCommand = `yt-dlp -f "bestaudio" -x --audio-format m4a -o "${tempPath}" --no-warnings "${url}"`;
-        await execAsync(altCommand);
+        await runYtDlp(['-f', 'bestaudio', '-x', '--audio-format', 'm4a', '-o', tempPath, '--no-warnings', '--', url]);
         
         if (fs.existsSync(tempPath)) {
           // Convert to MP3 using ffmpeg
@@ -573,10 +610,33 @@ app.get('/api/files', async (req, res) => {
 app.delete('/api/files/:type/:filename', async (req, res) => {
   try {
     const { type, filename } = req.params;
-    const dir = type === 'video' ? VIDEOS_DIR : AUDIOS_DIR;
-    const filePath = path.join(dir, filename);
+    const dirs = { video: VIDEOS_DIR, audio: AUDIOS_DIR };
+    const dir = dirs[type];
+    if (!dir) {
+      return res.status(400).json({ error: 'Invalid file type' });
+    }
 
-    if (fs.existsSync(filePath)) {
+    // Only plain file names are allowed: no separators, no "." or "..".
+    if (
+      typeof filename !== 'string' ||
+      filename.length === 0 ||
+      filename !== path.basename(filename) ||
+      filename.includes('/') ||
+      filename.includes('\\') ||
+      filename.includes('\0') ||
+      filename === '.' ||
+      filename === '..'
+    ) {
+      return res.status(400).json({ error: 'Invalid file name' });
+    }
+
+    // Belt and braces: the resolved path must stay inside the type's folder.
+    const filePath = path.resolve(dir, filename);
+    if (path.dirname(filePath) !== path.resolve(dir)) {
+      return res.status(400).json({ error: 'Invalid file name' });
+    }
+
+    if (fs.existsSync(filePath) && fs.lstatSync(filePath).isFile()) {
       fs.removeSync(filePath);
       res.json({ success: true, message: 'File deleted' });
     } else {
