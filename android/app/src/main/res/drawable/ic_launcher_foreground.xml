@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Download arrow over a tray, inside the adaptive icon's 66dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.72" android:scaleY="0.72" android:pivotX="54" android:pivotY="55" android:translateY="-1">
+        <path android:fillColor="#FFFFFF"
+        android:pathData="M47,30a4,4 0,0 1,4 -4h6a4,4 0,0 1,4 4V50H70.5a2,2 0,0 1,1.45 3.38L55.45,70.9a2,2 0,0 1,-2.9 0L36.05,53.38A2,2 0,0 1,37.5 50H47Z"/>
+        <path android:fillColor="#FFD9CF"
+        android:pathData="M33,77h42a3.5,3.5 0,0 1,0 7h-42a3.5,3.5 0,0 1,0 -7Z"/>
+    </group>
+</vector>
