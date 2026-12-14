@@ -56,7 +56,7 @@ shot 01-home
 
 # A link shared from another app, as YouTube's Share button does.
 adb shell am start -a android.intent.action.SEND -t text/plain \
-  --es android.intent.extra.TEXT "'شاهد هذا http://10.0.2.2:8090/trip.mp4'" -n $PKG/.MainActivity
+  --es android.intent.extra.TEXT "'شاهد هذا http://localhost:8090/trip.mp4'" -n $PKG/.MainActivity
 sleep 8
 shot 02-shared-link-sheet
 tap "تحميل" last
@@ -68,7 +68,7 @@ adb shell cmd statusbar collapse; sleep 1
 
 # Sound only.
 adb shell am start -a android.intent.action.SEND -t text/plain \
-  --es android.intent.extra.TEXT "http://10.0.2.2:8090/podcast.mp3" -n $PKG/.MainActivity
+  --es android.intent.extra.TEXT "http://localhost:8090/podcast.mp3" -n $PKG/.MainActivity
 sleep 8
 tap "صوت فقط"
 shot 05-audio-sheet
