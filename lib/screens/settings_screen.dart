@@ -157,7 +157,7 @@ class SettingsScreen extends StatelessWidget {
                             ),
                             title: const Text('دعم المنصات'),
                             subtitle: const Text(
-                              'YouTube, Facebook, Instagram, TikTok, Twitter/X, LinkedIn, Vimeo',
+                              'YouTube, Facebook, Instagram, TikTok, X, Snapchat, Vimeo, Reddit وأكثر من 1000 موقع آخر',
                             ),
                           ),
                         ],

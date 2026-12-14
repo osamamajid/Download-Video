@@ -1,15 +1,20 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/download_provider.dart';
+import '../providers/settings_provider.dart';
 
 class DownloadOptionsDialog extends StatefulWidget {
   final VideoInfo videoInfo;
   final String videoUrl;
 
+  /// Open the dialog with "audio only" already selected.
+  final bool audioOnly;
+
   const DownloadOptionsDialog({
     super.key,
     required this.videoInfo,
     required this.videoUrl,
+    this.audioOnly = false,
   });
 
   @override
@@ -23,11 +28,25 @@ class _DownloadOptionsDialogState extends State<DownloadOptionsDialog> {
   @override
   void initState() {
     super.initState();
+    _downloadAsAudio = widget.audioOnly || !widget.videoInfo.hasVideo;
     final formats = widget.videoInfo.formats
         .where((f) => f.hasVideo && f.hasAudio)
         .toList();
     if (formats.isNotEmpty) {
+      // Start on the default quality from the settings (best, 1080p, 720p,
+      // 480p), or the closest lower one the video has.
+      final wanted = context.read<SettingsProvider>().defaultQuality;
+      final wantedHeight = int.tryParse(wanted.replaceAll('p', ''));
       _selectedFormat = formats.first;
+      if (wantedHeight != null) {
+        for (final f in formats) {
+          final height = int.tryParse(f.quality.replaceAll('p', ''));
+          if (height != null && height <= wantedHeight) {
+            _selectedFormat = f;
+            break;
+          }
+        }
+      }
     }
   }
 
@@ -92,52 +111,36 @@ class _DownloadOptionsDialogState extends State<DownloadOptionsDialog> {
             ),
             const SizedBox(height: 20),
 
-            // Download Type Toggle
-            Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: Colors.grey.shade50,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    _downloadAsAudio
-                        ? Icons.music_note_rounded
-                        : Icons.videocam_rounded,
-                    color: theme.colorScheme.primary,
+            // Download type: video or audio only
+            if (widget.videoInfo.hasVideo)
+              SegmentedButton<bool>(
+                segments: const [
+                  ButtonSegment(
+                    value: false,
+                    icon: Icon(Icons.videocam_rounded),
+                    label: Text('فيديو'),
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          _downloadAsAudio ? 'تحميل كصوت' : 'تحميل كفيديو',
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                        Text(
-                          _downloadAsAudio
-                              ? 'MP3 - جودة صوت عالية'
-                              : 'MP4 - مع فيديو وصوت',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: Colors.grey.shade600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Switch(
-                    value: _downloadAsAudio,
-                    onChanged: (value) {
-                      setState(() {
-                        _downloadAsAudio = value;
-                      });
-                    },
+                  ButtonSegment(
+                    value: true,
+                    icon: Icon(Icons.music_note_rounded),
+                    label: Text('صوت فقط'),
                   ),
                 ],
+                selected: {_downloadAsAudio},
+                onSelectionChanged: (value) {
+                  setState(() {
+                    _downloadAsAudio = value.first;
+                  });
+                },
+              ),
+            const SizedBox(height: 8),
+            Text(
+              _downloadAsAudio
+                  ? 'MP3 - الصوت فقط بأعلى جودة متاحة'
+                  : 'MP4 - فيديو مع الصوت',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: Colors.grey.shade600,
               ),
             ),
             const SizedBox(height: 20),
@@ -166,12 +169,11 @@ class _DownloadOptionsDialogState extends State<DownloadOptionsDialog> {
                   ),
                   items: formats.map((f) {
                     String qualityLabel = f.quality;
-                    if (qualityLabel.contains('p')) {
-                      qualityLabel = qualityLabel;
-                    } else if (qualityLabel == 'best') {
+                    if (qualityLabel == 'best') {
                       qualityLabel = 'أفضل جودة';
-                    } else {
-                      qualityLabel = '$qualityLabel - ${f.container.toUpperCase()}';
+                    }
+                    if (f.filesize > 0) {
+                      qualityLabel = '$qualityLabel  (~${_formatSize(f.filesize)})';
                     }
 
                     return DropdownMenuItem(
@@ -209,10 +211,10 @@ class _DownloadOptionsDialogState extends State<DownloadOptionsDialog> {
                   
                   if (_downloadAsAudio) {
                     provider.downloadAudio(url: widget.videoUrl);
-                  } else if (_selectedFormat != null) {
+                  } else {
                     provider.downloadVideo(
                       url: widget.videoUrl,
-                      qualityOrItag: _selectedFormat!.itag,
+                      qualityOrItag: _selectedFormat?.itag ?? 'best',
                     );
                   }
                 },
@@ -240,6 +242,16 @@ class _DownloadOptionsDialogState extends State<DownloadOptionsDialog> {
         ),
       ),
     );
+  }
+
+  String _formatSize(int bytes) {
+    if (bytes >= 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
+    }
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(0)} MB';
+    }
+    return '${(bytes / 1024).toStringAsFixed(0)} KB';
   }
 
   IconData _getQualityIcon(String quality) {
