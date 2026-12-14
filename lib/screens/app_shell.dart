@@ -51,7 +51,7 @@ class AppShellState extends State<AppShell> {
       body: IndexedStack(
         index: index,
         children: [
-          HomeScreen(key: _home, onOpenFiles: (folder) => openTab(1, folder: folder)),
+          HomeScreen(key: _home, onOpenFiles: (folder) => openTab(1, folder: folder), onOpenSettings: () => openTab(2)),
           FilesScreen(key: _files),
           const SettingsScreen(),
         ],

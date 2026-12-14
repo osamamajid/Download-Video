@@ -13,10 +13,13 @@ import '../widgets/file_actions.dart';
 
 /// The first page: paste links, quick tools, the download list, folders.
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, required this.onOpenFiles});
+  const HomeScreen({super.key, required this.onOpenFiles, this.onOpenSettings});
 
   /// Switches to «ملفاتي», opened at a folder when one is given.
   final void Function(String? folder) onOpenFiles;
+
+  /// Switches to the settings page, to set the server address.
+  final VoidCallback? onOpenSettings;
 
   @override
   State<HomeScreen> createState() => HomeScreenState();
@@ -193,6 +196,20 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         child: ListView(
           padding: const EdgeInsets.only(bottom: 24),
           children: [
+            if (provider.statusError != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                child: Card(
+                  color: scheme.errorContainer,
+                  child: ListTile(
+                    leading: Icon(Icons.cloud_off, color: scheme.onErrorContainer),
+                    title: Text('الخادم غير متصل', style: TextStyle(color: scheme.onErrorContainer)),
+                    subtitle: Text('شغّل الخادم على الكمبيوتر وضع عنوانه في الإعدادات',
+                        style: TextStyle(color: scheme.onErrorContainer)),
+                    trailing: TextButton(onPressed: widget.onOpenSettings, child: const Text('ضبط')),
+                  ),
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
               child: TextField(

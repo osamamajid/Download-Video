@@ -96,6 +96,23 @@ Future<FakeServer> pumpApp(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('an unreachable server shows a banner that leads to the settings', (tester) async {
+    SharedPreferences.setMockInitialValues({'server_url': 'http://server.test'});
+    await tester.binding.setSurfaceSize(const Size(420, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final offline = MockClient((_) async => throw http.ClientException('offline'));
+    await tester.pumpWidget(VideoDownloaderApp(
+      downloads: (url) => DownloadProvider(serverUrl: 'http://server.test', client: offline),
+      settings: SettingsProvider(),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('الخادم غير متصل'), findsOneWidget);
+    await tester.tap(find.text('ضبط'));
+    await tester.pumpAndSettle();
+    expect(find.text('عنوان الخادم'), findsOneWidget);
+  });
+
   testWidgets('home shows the link field, tools, downloads and folders', (tester) async {
     await pumpApp(tester);
 
