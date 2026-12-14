@@ -16,7 +16,9 @@ const PORT = process.env.PORT || 3000;
 
 app.use(cors());
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
+// The app's web build (flutter build web), so a browser can use the server
+// directly. WEB_APP_DIR points at another folder, e.g. ../build/web.
+app.use(express.static(process.env.WEB_APP_DIR ? path.resolve(process.env.WEB_APP_DIR) : path.join(__dirname, 'public')));
 
 // Serve downloaded files (the hidden library data and thumbnails are not served).
 app.use('/downloads', (req, res, next) => (/\/\./.test(req.path) ? res.sendStatus(404) : next()));
