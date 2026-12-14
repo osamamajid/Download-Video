@@ -1,356 +1,186 @@
-import 'package:flutter/material.dart';
-import 'package:video_player/video_player.dart';
 import 'package:chewie/chewie.dart';
+import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:video_player/video_player.dart';
+
 import '../providers/download_provider.dart';
+import '../utils/format.dart';
+import '../widgets/common.dart';
 
+/// Plays a video or a sound file straight from the server.
 class MediaPlayerScreen extends StatefulWidget {
-  final DownloadedFile file;
-
   const MediaPlayerScreen({super.key, required this.file});
+  final LibraryFile file;
 
   @override
   State<MediaPlayerScreen> createState() => _MediaPlayerScreenState();
 }
 
 class _MediaPlayerScreenState extends State<MediaPlayerScreen> {
-  VideoPlayerController? _videoController;
-  ChewieController? _chewieController;
-  bool _isInitialized = false;
+  VideoPlayerController? _video;
+  ChewieController? _chewie;
   String? _error;
 
   @override
   void initState() {
     super.initState();
-    _initializePlayer();
+    _init();
   }
 
-  Future<void> _initializePlayer() async {
+  Future<void> _init() async {
+    final url = context.read<DownloadProvider>().fileUrl(widget.file);
     try {
-      final provider = context.read<DownloadProvider>();
-      final fileUrl = '${provider.baseUrl}${widget.file.urlPath}';
-
-      // video_player plays audio-only files too (mp3, m4a), so the same
-      // controller drives both; audio just gets its own controls below.
-      _videoController = VideoPlayerController.networkUrl(Uri.parse(fileUrl));
-      await _videoController!.initialize();
+      // video_player plays sound files too, so one controller drives both.
+      final c = VideoPlayerController.networkUrl(Uri.parse(url));
+      _video = c;
+      await c.initialize();
       if (!mounted) return;
-
-      if (widget.file.type == 'video') {
-        _chewieController = ChewieController(
-          videoPlayerController: _videoController!,
-          autoPlay: false,
-          looping: false,
-          aspectRatio: _videoController!.value.aspectRatio,
+      if (widget.file.isVideo) {
+        final scheme = Theme.of(context).colorScheme;
+        _chewie = ChewieController(
+          videoPlayerController: c,
+          aspectRatio: c.value.aspectRatio == 0 ? 16 / 9 : c.value.aspectRatio,
           allowFullScreen: true,
-          allowMuting: true,
-          showControls: true,
           materialProgressColors: ChewieProgressColors(
-            playedColor: Theme.of(context).colorScheme.primary,
-            handleColor: Theme.of(context).colorScheme.primary,
-            backgroundColor: Colors.grey,
-            bufferedColor: Colors.grey.shade300,
+            playedColor: scheme.primary,
+            handleColor: scheme.primary,
+            bufferedColor: Colors.white38,
+            backgroundColor: Colors.white24,
           ),
         );
       }
-
-      setState(() {
-        _isInitialized = true;
-      });
+      setState(() {});
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _error = 'فشل في تحميل الملف: $e';
-        });
-      }
+      if (mounted) setState(() => _error = 'تعذر تشغيل الملف');
     }
   }
 
   @override
   void dispose() {
-    _videoController?.dispose();
-    _chewieController?.dispose();
+    _chewie?.dispose();
+    _video?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final f = widget.file;
+    final provider = context.read<DownloadProvider>();
+    final dark = f.isVideo;
+    final scheme = Theme.of(context).colorScheme;
 
     return Scaffold(
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              theme.colorScheme.primary.withOpacity(0.1),
-              Colors.black.withOpacity(0.9),
-            ],
+      backgroundColor: dark ? Colors.black : null,
+      appBar: AppBar(
+        backgroundColor: dark ? Colors.black : null,
+        foregroundColor: dark ? Colors.white : null,
+        title: Text(f.title, maxLines: 1, overflow: TextOverflow.ellipsis,
+            style: dark ? const TextStyle(color: Colors.white, fontSize: 18) : null),
+        actions: [
+          IconButton(
+            tooltip: 'مشاركة',
+            icon: const Icon(Icons.share_outlined),
+            onPressed: () => guard(context, () => provider.share(f)),
           ),
-        ),
-        child: SafeArea(
-          child: Column(
-            children: [
-              // App Bar
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                child: Row(
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.arrow_back_rounded,
-                          color: Colors.white),
-                      onPressed: () => Navigator.of(context).pop(),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        widget.file.name,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    IconButton(
-                      icon:
-                          const Icon(Icons.share_rounded, color: Colors.white),
-                      onPressed: () {
-                        Provider.of<DownloadProvider>(context, listen: false)
-                            .shareFile(widget.file);
-                      },
-                    ),
-                  ],
-                ),
-              ),
-
-              // Player
-              Expanded(
-                child: Center(
-                  child: _error != null
-                      ? Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Icon(
-                              Icons.error_outline_rounded,
-                              size: 64,
-                              color: Colors.white,
-                            ),
-                            const SizedBox(height: 16),
-                            Text(
-                              _error!,
-                              style: const TextStyle(color: Colors.white),
-                              textAlign: TextAlign.center,
-                            ),
-                            const SizedBox(height: 24),
-                            ElevatedButton(
-                              onPressed: () => Navigator.of(context).pop(),
-                              child: const Text('رجوع'),
-                            ),
-                          ],
-                        )
-                      : !_isInitialized
-                          ? const Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                CircularProgressIndicator(
-                                  valueColor: AlwaysStoppedAnimation<Color>(
-                                      Colors.white),
-                                ),
-                                SizedBox(height: 16),
-                                Text(
-                                  'جاري التحميل...',
-                                  style: TextStyle(color: Colors.white),
-                                ),
-                              ],
-                            )
-                          : widget.file.type == 'video'
-                              ? Chewie(controller: _chewieController!)
-                              : _buildAudioPlayer(theme),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildAudioPlayer(ThemeData theme) {
-    return Container(
-      padding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Container(
-            width: 200,
-            height: 200,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: LinearGradient(
-                colors: [
-                  theme.colorScheme.primary,
-                  theme.colorScheme.secondary,
-                ],
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: theme.colorScheme.primary.withOpacity(0.5),
-                  blurRadius: 30,
-                  spreadRadius: 10,
-                ),
-              ],
-            ),
-            child: const Icon(
-              Icons.music_note_rounded,
-              size: 100,
-              color: Colors.white,
-            ),
-          ),
-          const SizedBox(height: 32),
-          Text(
-            widget.file.name,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 20,
-              fontWeight: FontWeight.bold,
-            ),
-            textAlign: TextAlign.center,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
-          const SizedBox(height: 24),
-          _buildAudioControls(theme),
         ],
       ),
+      body: _error != null
+          ? Center(child: Text(_error!, style: TextStyle(color: dark ? Colors.white : scheme.error)))
+          : _video == null || !_video!.value.isInitialized
+              ? const Center(child: CircularProgressIndicator())
+              : f.isVideo
+                  ? Center(child: Chewie(controller: _chewie!))
+                  : _AudioPlayer(controller: _video!, file: f),
     );
   }
+}
 
-  Widget _buildAudioControls(ThemeData theme) {
-    final controller = _videoController!;
+class _AudioPlayer extends StatelessWidget {
+  const _AudioPlayer({required this.controller, required this.file});
+  final VideoPlayerController controller;
+  final LibraryFile file;
 
-    return ValueListenableBuilder<VideoPlayerValue>(
-      valueListenable: controller,
-      builder: (context, value, _) {
-        final duration = value.duration;
-        final position =
-            value.position > duration ? duration : value.position;
-        final maxMs = duration.inMilliseconds.toDouble();
-        final finished =
-            duration > Duration.zero && position >= duration && !value.isPlaying;
-
-        return Column(
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
           children: [
-            // Time labels stay left-to-right even in the Arabic layout
-            Directionality(
-              textDirection: TextDirection.ltr,
-              child: Column(
-                children: [
-                  SliderTheme(
-                    data: SliderTheme.of(context).copyWith(
-                      activeTrackColor: theme.colorScheme.primary,
-                      inactiveTrackColor: Colors.white24,
-                      thumbColor: Colors.white,
-                      overlayColor:
-                          theme.colorScheme.primary.withOpacity(0.2),
+            const Spacer(),
+            Container(
+              width: 220,
+              height: 220,
+              decoration: BoxDecoration(
+                color: scheme.primaryContainer,
+                borderRadius: BorderRadius.circular(32),
+              ),
+              child: Icon(Icons.music_note_rounded, size: 110, color: scheme.onPrimaryContainer),
+            ),
+            const SizedBox(height: 28),
+            Text(file.title, textAlign: TextAlign.center, maxLines: 2, style: text.titleLarge),
+            const SizedBox(height: 4),
+            Text('${file.ext.toUpperCase()}‏ · ‏${formatBytes(file.size)}',
+                style: text.bodyMedium?.copyWith(color: scheme.onSurfaceVariant)),
+            const Spacer(),
+            ValueListenableBuilder<VideoPlayerValue>(
+              valueListenable: controller,
+              builder: (context, v, _) {
+                final total = v.duration.inMilliseconds.toDouble();
+                final pos = v.position.inMilliseconds.clamp(0, total.toInt()).toDouble();
+                return Column(
+                  children: [
+                    Slider(
+                      value: total == 0 ? 0 : pos,
+                      max: total == 0 ? 1 : total,
+                      onChanged: (x) => controller.seekTo(Duration(milliseconds: x.round())),
                     ),
-                    child: Slider(
-                      min: 0,
-                      max: maxMs > 0 ? maxMs : 1,
-                      value: maxMs > 0
-                          ? position.inMilliseconds.toDouble().clamp(0, maxMs)
-                          : 0,
-                      onChanged: maxMs > 0
-                          ? (v) => controller
-                              .seekTo(Duration(milliseconds: v.round()))
-                          : null,
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(formatClock(pos / 1000), style: text.bodySmall),
+                          Text(formatClock(total / 1000), style: text.bodySmall),
+                        ],
+                      ),
                     ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 24),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    const SizedBox(height: 12),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Text(
-                          _formatDuration(position),
-                          style: const TextStyle(color: Colors.white70),
+                        IconButton(
+                          tooltip: 'رجوع 10 ثوانٍ',
+                          iconSize: 32,
+                          icon: const Icon(Icons.replay_10),
+                          onPressed: () => controller.seekTo(v.position - const Duration(seconds: 10)),
                         ),
-                        Text(
-                          _formatDuration(duration),
-                          style: const TextStyle(color: Colors.white70),
+                        const SizedBox(width: 16),
+                        IconButton.filled(
+                          tooltip: v.isPlaying ? 'إيقاف مؤقت' : 'تشغيل',
+                          iconSize: 44,
+                          icon: Icon(v.isPlaying ? Icons.pause : Icons.play_arrow),
+                          onPressed: () => v.isPlaying ? controller.pause() : controller.play(),
+                        ),
+                        const SizedBox(width: 16),
+                        IconButton(
+                          tooltip: 'تقديم 10 ثوانٍ',
+                          iconSize: 32,
+                          icon: const Icon(Icons.forward_10),
+                          onPressed: () => controller.seekTo(v.position + const Duration(seconds: 10)),
                         ),
                       ],
                     ),
-                  ),
-                  const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      IconButton(
-                        iconSize: 36,
-                        color: Colors.white,
-                        tooltip: 'رجوع 10 ثوانٍ',
-                        icon: const Icon(Icons.replay_10_rounded),
-                        onPressed: () => controller.seekTo(
-                          position - const Duration(seconds: 10),
-                        ),
-                      ),
-                      const SizedBox(width: 16),
-                      Container(
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: theme.colorScheme.primary,
-                        ),
-                        child: IconButton(
-                          iconSize: 48,
-                          color: Colors.white,
-                          tooltip: value.isPlaying ? 'إيقاف مؤقت' : 'تشغيل',
-                          icon: Icon(
-                            value.isPlaying
-                                ? Icons.pause_rounded
-                                : Icons.play_arrow_rounded,
-                          ),
-                          onPressed: () async {
-                            if (value.isPlaying) {
-                              await controller.pause();
-                            } else {
-                              if (finished) {
-                                await controller.seekTo(Duration.zero);
-                              }
-                              await controller.play();
-                            }
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 16),
-                      IconButton(
-                        iconSize: 36,
-                        color: Colors.white,
-                        tooltip: 'تقديم 10 ثوانٍ',
-                        icon: const Icon(Icons.forward_10_rounded),
-                        onPressed: () => controller.seekTo(
-                          position + const Duration(seconds: 10),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+                  ],
+                );
+              },
             ),
+            const SizedBox(height: 24),
           ],
-        );
-      },
+        ),
+      ),
     );
-  }
-
-  String _formatDuration(Duration d) {
-    final hours = d.inHours;
-    final minutes = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final seconds = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return hours > 0 ? '$hours:$minutes:$seconds' : '$minutes:$seconds';
   }
 }

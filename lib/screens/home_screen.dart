@@ -1,793 +1,339 @@
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:percent_indicator/linear_percent_indicator.dart';
 import 'package:provider/provider.dart';
 
 import '../providers/download_provider.dart';
 import '../providers/settings_provider.dart';
-import '../widgets/download_options_dialog.dart';
-import 'files_screen.dart';
-import 'settings_screen.dart';
+import '../theme.dart';
+import '../utils/format.dart';
+import '../widgets/common.dart';
+import '../widgets/download_sheet.dart';
+import '../widgets/file_actions.dart';
 
+/// The first page: paste links, quick tools, the download list, folders.
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({super.key, required this.onOpenFiles, this.onOpenSettings});
+
+  /// Switches to «ملفاتي», opened at a folder when one is given.
+  final void Function(String? folder) onOpenFiles;
+
+  /// Switches to the settings page, to set the server address.
+  final VoidCallback? onOpenSettings;
 
   @override
-  State<HomeScreen> createState() => _HomeScreenState();
+  State<HomeScreen> createState() => HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
-  final _urlController = TextEditingController();
-  final _scrollController = ScrollController();
+class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+  final _link = TextEditingController();
+  bool _checking = false;
+  String? _clipboardLink;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _link.addListener(() => setState(() {}));
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkClipboard());
+  }
 
   @override
   void dispose() {
-    _urlController.dispose();
-    _scrollController.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    _link.dispose();
     super.dispose();
   }
 
-  // For the badge in the link box only: any site yt-dlp supports downloads,
-  // not just the ones named here.
-  String _detectPlatform(String url) {
-    final u = url.toLowerCase();
-    const names = {
-      'youtube.com': 'YouTube',
-      'youtu.be': 'YouTube',
-      'facebook.com': 'Facebook',
-      'fb.watch': 'Facebook',
-      'fb.com': 'Facebook',
-      'instagram.com': 'Instagram',
-      'tiktok.com': 'TikTok',
-      'twitter.com': 'Twitter/X',
-      'x.com': 'Twitter/X',
-      'snapchat.com': 'Snapchat',
-      'threads.net': 'Threads',
-      'linkedin.com': 'LinkedIn',
-      'vimeo.com': 'Vimeo',
-      'reddit.com': 'Reddit',
-      'pinterest.': 'Pinterest',
-      'pin.it': 'Pinterest',
-      'twitch.tv': 'Twitch',
-      'dailymotion.com': 'Dailymotion',
-      'soundcloud.com': 'SoundCloud',
-    };
-    for (final entry in names.entries) {
-      if (RegExp('(^|[/.])${RegExp.escape(entry.key)}').hasMatch(u)) {
-        return entry.value;
-      }
-    }
-    return 'منصة أخرى';
-  }
-
-  IconData _getPlatformIcon(String platform) {
-    switch (platform) {
-      case 'YouTube':
-        return Icons.play_circle_filled;
-      case 'Facebook':
-        return Icons.facebook;
-      case 'Twitter/X':
-        return Icons.alternate_email;
-      case 'Instagram':
-        return Icons.camera_alt;
-      case 'TikTok':
-        return Icons.music_video;
-      default:
-        return Icons.video_library;
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _checkClipboard();
+      context.read<DownloadProvider>().refreshJobs();
     }
   }
 
-  Color _getPlatformColor(String platform) {
-    switch (platform) {
-      case 'YouTube':
-        return Colors.red;
-      case 'Facebook':
-        return Colors.blue.shade700;
-      case 'Twitter/X':
-        return Colors.black;
-      case 'Instagram':
-        return Colors.purple;
-      case 'TikTok':
-        return Colors.black;
-      default:
-        return Colors.grey;
+  /// Offers a link the user copied in another app. Browsers ask before
+  /// reading the clipboard, so on the web only the paste button reads it.
+  Future<void> _checkClipboard() async {
+    if (kIsWeb || !mounted || !context.read<SettingsProvider>().autoDetectLinks) return;
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final links = extractLinks(data?.text ?? '');
+    if (!mounted) return;
+    final link = links.isEmpty ? null : links.first;
+    setState(() => _clipboardLink = (link != null && !_link.text.contains(link)) ? link : null);
+  }
+
+  Future<void> _paste() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text?.trim() ?? '';
+    if (text.isEmpty) {
+      if (mounted) showMessage(context, 'الحافظة فارغة');
+      return;
+    }
+    _link.text = text;
+    setState(() => _clipboardLink = null);
+  }
+
+  /// A link shared from another app: check it right away.
+  void handleSharedText(String text) {
+    _link.text = text.trim();
+    _submit();
+  }
+
+  Future<void> _submit() async {
+    final links = extractLinks(_link.text);
+    if (links.isEmpty) {
+      showMessage(context, 'الصق رابطًا صحيحًا يبدأ بـ http أو https', error: true);
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    if (links.length > 1) {
+      await showManyLinksSheet(context, links);
+      return;
+    }
+    setState(() => _checking = true);
+    final info = await guard(context, () => context.read<DownloadProvider>().fetchInfo(links.first));
+    if (!mounted) return;
+    setState(() => _checking = false);
+    if (info != null) {
+      await showDownloadSheet(context, info);
+      if (mounted) _link.clear();
     }
   }
 
-  void _handleQuickPlatform(String platform) {
-    String url = '';
-    switch (platform) {
-      case 'YouTube':
-        url = 'https://www.youtube.com/';
-        break;
-      case 'Instagram':
-        url = 'https://www.instagram.com/';
-        break;
-      case 'TikTok':
-        url = 'https://www.tiktok.com/';
-        break;
-      case 'Facebook':
-        url = 'https://www.facebook.com/';
-        break;
+  Future<void> _tool(ToolKind tool) async {
+    final f = await pickFileForTool(context, tool);
+    if (f != null && mounted) await runTool(context, tool, f);
+  }
+
+  Future<void> _newFolder() async {
+    final name = await askText(context, title: 'مجلد جديد', hint: 'اسم المجلد', confirm: 'إنشاء');
+    if (name == null || !mounted) return;
+    await guard(context, () => context.read<DownloadProvider>().createFolder(name), done: 'أُنشئ المجلد «$name»');
+  }
+
+  Future<void> _manyLinks() async {
+    final text = await showDialog<String>(
+      context: context,
+      builder: (ctx) {
+        final c = TextEditingController();
+        return AlertDialog(
+          title: const Text('عدة روابط'),
+          content: TextField(
+            controller: c,
+            autofocus: true,
+            minLines: 4,
+            maxLines: 8,
+            textDirection: TextDirection.ltr,
+            decoration: const InputDecoration(hintText: 'رابط في كل سطر'),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('متابعة')),
+          ],
+        );
+      },
+    );
+    if (text == null || !mounted) return;
+    final links = extractLinks(text);
+    if (links.isEmpty) {
+      showMessage(context, 'لم أجد روابط في النص', error: true);
+    } else if (links.length == 1) {
+      _link.text = links.first;
+      await _submit();
+    } else {
+      await showManyLinksSheet(context, links);
     }
-    _urlController.text = url;
-    setState(() {});
+  }
+
+  void _openJob(Job job) {
+    final provider = context.read<DownloadProvider>();
+    final f = job.type != null && job.file != null ? provider.findFile(job.type!, job.file!) : null;
+    if (f != null) {
+      openFile(context, f);
+    } else {
+      widget.onOpenFiles(null);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<DownloadProvider>();
-    final settings = context.watch<SettingsProvider>();
-    final theme = Theme.of(context);
-    final url = _urlController.text.trim();
-    final platform = url.isNotEmpty ? _detectPlatform(url) : null;
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final active = provider.activeJobs;
+    final finished = provider.finishedJobs.take(6).toList();
+    final anyRunning = active.any((j) => j.isActive);
+    final anyPaused = active.any((j) => j.isPaused);
 
-    // Auto-detect clipboard
-    if (settings.autoDetectLinks) {
-      Clipboard.getData('text/plain').then((data) {
-        if (data?.text != null && 
-            (data!.text!.contains('http') || data.text!.contains('www'))) {
-          if (_urlController.text.isEmpty) {
-            _urlController.text = data.text!;
-            setState(() {});
-          }
-        }
-      });
-    }
+    final tools = [
+      (Icons.content_cut, 'قص الصوت', ToolColors.trim, () => _tool(ToolKind.trim)),
+      (Icons.notifications_active_outlined, 'نغمة رنين', ToolColors.ringtone, () => _tool(ToolKind.ringtone)),
+      (Icons.compress, 'ضغط فيديو', ToolColors.compress, () => _tool(ToolKind.compress)),
+      (Icons.graphic_eq, 'إزالة الصوت', ToolColors.voice, () => _tool(ToolKind.separate)),
+      (Icons.auto_fix_high, 'إزالة الخلفية', ToolColors.background, () => _tool(ToolKind.removeBg)),
+      (Icons.emoji_emotions_outlined, 'ملصق واتساب', ToolColors.sticker, () => _tool(ToolKind.sticker)),
+      (Icons.playlist_add, 'عدة روابط', ToolColors.links, _manyLinks),
+      (Icons.create_new_folder_outlined, 'مجلد جديد', ToolColors.folder, _newFolder),
+    ];
 
     return Scaffold(
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              theme.colorScheme.primary.withOpacity(0.1),
-              theme.colorScheme.secondary.withOpacity(0.05),
-            ],
-          ),
-        ),
-        child: SafeArea(
-          child: Column(
-            children: [
-              // App Bar
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                decoration: BoxDecoration(
-                  color: theme.scaffoldBackgroundColor,
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withOpacity(0.05),
-                      blurRadius: 10,
-                      offset: const Offset(0, 2),
-                    ),
-                  ],
+      appBar: AppBar(
+        title: const Text('تحميل الفيديوهات'),
+        actions: [
+          if (provider.statusError != null)
+            IconButton(
+              tooltip: 'الخادم غير متصل',
+              icon: Icon(Icons.cloud_off, color: scheme.error),
+              onPressed: () => showMessage(context, provider.statusError!, error: true),
+            ),
+          IconButton(tooltip: 'تحديث', icon: const Icon(Icons.refresh), onPressed: provider.refreshAll),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: provider.refreshAll,
+        child: ListView(
+          padding: const EdgeInsets.only(bottom: 24),
+          children: [
+            if (provider.statusError != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                child: Card(
+                  color: scheme.errorContainer,
+                  child: ListTile(
+                    leading: Icon(Icons.cloud_off, color: scheme.onErrorContainer),
+                    title: Text('الخادم غير متصل', style: TextStyle(color: scheme.onErrorContainer)),
+                    subtitle: Text('شغّل الخادم على الكمبيوتر وضع عنوانه في الإعدادات',
+                        style: TextStyle(color: scheme.onErrorContainer)),
+                    trailing: TextButton(onPressed: widget.onOpenSettings, child: const Text('ضبط')),
+                  ),
                 ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.download_rounded,
-                      color: theme.colorScheme.primary,
-                      size: 28,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        'تحميل الفيديوهات',
-                        style: theme.textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.bold,
-                          color: theme.colorScheme.primary,
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.folder_rounded),
-                      onPressed: () async {
-                        await provider.refreshFiles();
-                        if (!context.mounted) return;
-                        Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (_) => const FilesScreen(),
-                          ),
-                        );
-                      },
-                      tooltip: 'الملفات المحملة',
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.settings_rounded),
+              ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+              child: TextField(
+                controller: _link,
+                minLines: 1,
+                maxLines: 4,
+                keyboardType: TextInputType.url,
+                textInputAction: TextInputAction.go,
+                onSubmitted: (_) => _submit(),
+                decoration: InputDecoration(
+                  hintText: 'الصق رابطًا أو أكثر',
+                  prefixIcon: const Icon(Icons.link),
+                  suffixIcon: _link.text.isEmpty
+                      ? TextButton.icon(onPressed: _paste, icon: const Icon(Icons.content_paste, size: 18), label: const Text('لصق'))
+                      : IconButton(tooltip: 'مسح', icon: const Icon(Icons.close), onPressed: _link.clear),
+                ),
+              ),
+            ),
+            if (_clipboardLink != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: Card(
+                  color: scheme.secondaryContainer,
+                  child: ListTile(
+                    leading: const Icon(Icons.content_paste_go),
+                    title: const Text('رابط في الحافظة'),
+                    subtitle: Text(_clipboardLink!, maxLines: 1, overflow: TextOverflow.ellipsis, textDirection: TextDirection.ltr),
+                    trailing: TextButton(
                       onPressed: () {
-                        Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (_) => const SettingsScreen(),
-                          ),
-                        );
+                        _link.text = _clipboardLink!;
+                        setState(() => _clipboardLink = null);
+                        _submit();
                       },
-                      tooltip: 'الإعدادات',
+                      child: const Text('تحميل'),
                     ),
+                  ),
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: FilledButton.icon(
+                onPressed: _checking ? null : _submit,
+                style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+                icon: _checking
+                    ? const SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.download),
+                label: Text(_checking ? 'جارٍ فحص الرابط…' : 'تحميل'),
+              ),
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 104,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                children: [
+                  for (final t in tools) ToolTile(icon: t.$1, label: t.$2, color: t.$3, onTap: t.$4),
+                ],
+              ),
+            ),
+            if (active.isNotEmpty) ...[
+              SectionHeader(
+                title: 'قيد التحميل‏ · ‏${active.length}',
+                action: anyRunning ? 'إيقاف الكل' : (anyPaused ? 'استئناف الكل' : null),
+                onAction: () => guard(context, anyRunning ? provider.pauseAll : provider.resumeAll),
+              ),
+              for (final j in active) JobTile(key: ValueKey(j.id), job: j),
+            ],
+            if (finished.isNotEmpty) ...[
+              SectionHeader(
+                title: 'انتهى مؤخرًا',
+                action: 'مسح القائمة',
+                onAction: () => guard(context, provider.clearFinished),
+              ),
+              for (final j in finished) JobTile(key: ValueKey(j.id), job: j, onOpen: () => _openJob(j)),
+            ],
+            if (active.isEmpty && finished.isEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+                child: Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Row(
+                      children: [
+                        Icon(Icons.ios_share, color: scheme.primary),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            'لا تحميلات الآن. الصق رابطًا من يوتيوب أو إنستغرام أو تيك توك أو أي موقع، '
+                            'أو اضغط «مشاركة» في التطبيق نفسه واختر «تحميل الفيديوهات».',
+                            style: text.bodyMedium,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            SectionHeader(title: 'المجلدات', action: 'عرض الكل', onAction: () => widget.onOpenFiles(null)),
+            if (provider.folders.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text('لا توجد مجلدات بعد. أنشئ مجلدًا لترتيب ملفاتك.',
+                    style: text.bodyMedium?.copyWith(color: scheme.onSurfaceVariant)),
+              )
+            else
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: GridView.count(
+                  crossAxisCount: 3,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 1.05,
+                  children: [
+                    for (final f in provider.folders.take(6))
+                      FolderCard(name: f.name, count: f.count, onTap: () => widget.onOpenFiles(f.name)),
                   ],
                 ),
               ),
-
-              // Main Content
-              Expanded(
-                child: SingleChildScrollView(
-                  controller: _scrollController,
-                  padding: const EdgeInsets.all(20),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      // Quick Platform Buttons
-                      Card(
-                        elevation: 4,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Container(
-                          padding: const EdgeInsets.all(16),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(20),
-                            gradient: LinearGradient(
-                              colors: [
-                                theme.colorScheme.primary.withOpacity(0.1),
-                                theme.colorScheme.secondary.withOpacity(0.05),
-                              ],
-                            ),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Icon(
-                                    Icons.apps_rounded,
-                                    color: theme.colorScheme.primary,
-                                    size: 20,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    'منصات سريعة',
-                                    style: theme.textTheme.titleSmall?.copyWith(
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 12),
-                              Wrap(
-                                spacing: 12,
-                                runSpacing: 12,
-                                children: [
-                                  _buildPlatformButton(
-                                    context,
-                                    'YouTube',
-                                    Icons.play_circle_filled,
-                                    Colors.red,
-                                  ),
-                                  _buildPlatformButton(
-                                    context,
-                                    'Instagram',
-                                    Icons.camera_alt,
-                                    Colors.purple,
-                                  ),
-                                  _buildPlatformButton(
-                                    context,
-                                    'TikTok',
-                                    Icons.music_video,
-                                    Colors.black,
-                                  ),
-                                  _buildPlatformButton(
-                                    context,
-                                    'Facebook',
-                                    Icons.facebook,
-                                    Colors.blue.shade700,
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-
-                      const SizedBox(height: 20),
-
-                      // URL Input Card
-                      Card(
-                        elevation: 6,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Container(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(20),
-                            gradient: LinearGradient(
-                              colors: [
-                                theme.colorScheme.primary.withOpacity(0.1),
-                                theme.colorScheme.secondary.withOpacity(0.05),
-                              ],
-                            ),
-                          ),
-                          padding: const EdgeInsets.all(20),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Icon(
-                                    Icons.link_rounded,
-                                    color: theme.colorScheme.primary,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    'رابط الفيديو',
-                                    style: theme.textTheme.titleMedium?.copyWith(
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 16),
-                              TextField(
-                                controller: _urlController,
-                                decoration: InputDecoration(
-                                  hintText: 'الصق رابط الفيديو من أي منصة...',
-                                  hintStyle: TextStyle(
-                                    color: Colors.grey.shade500,
-                                  ),
-                                  filled: true,
-                                  fillColor: Colors.white,
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                    borderSide: BorderSide.none,
-                                  ),
-                                  enabledBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                    borderSide: BorderSide(
-                                      color: Colors.grey.shade300,
-                                    ),
-                                  ),
-                                  focusedBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                    borderSide: BorderSide(
-                                      color: theme.colorScheme.primary,
-                                      width: 2,
-                                    ),
-                                  ),
-                                  contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 20,
-                                    vertical: 16,
-                                  ),
-                                  suffixIcon: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (platform != null)
-                                        Container(
-                                          margin: const EdgeInsets.only(right: 8),
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 12,
-                                            vertical: 6,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: _getPlatformColor(platform),
-                                            borderRadius: BorderRadius.circular(20),
-                                          ),
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Icon(
-                                                _getPlatformIcon(platform),
-                                                size: 16,
-                                                color: Colors.white,
-                                              ),
-                                              const SizedBox(width: 4),
-                                              Text(
-                                                platform,
-                                                style: const TextStyle(
-                                                  color: Colors.white,
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.bold,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      IconButton(
-                                        icon: const Icon(Icons.paste_rounded),
-                                        onPressed: () async {
-                                          final clipboardData =
-                                              await Clipboard.getData('text/plain');
-                                          if (clipboardData?.text != null) {
-                                            _urlController.text = clipboardData!.text!;
-                                            setState(() {});
-                                          }
-                                        },
-                                        tooltip: 'لصق',
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                onChanged: (_) => setState(() {}),
-                              ),
-                              const SizedBox(height: 16),
-                              SizedBox(
-                                width: double.infinity,
-                                child: ElevatedButton.icon(
-                                  onPressed: provider.loadingInfo || url.isEmpty
-                                      ? null
-                                      : () {
-                                          provider.fetchVideoInfo(url);
-                                        },
-                                  icon: provider.loadingInfo
-                                      ? const SizedBox(
-                                          width: 20,
-                                          height: 20,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                            valueColor: AlwaysStoppedAnimation<Color>(
-                                              Colors.white,
-                                            ),
-                                          ),
-                                        )
-                                      : const Icon(Icons.search_rounded),
-                                  label: Text(
-                                    provider.loadingInfo
-                                        ? 'جاري البحث...'
-                                        : 'جلب معلومات الفيديو',
-                                    style: const TextStyle(
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  style: ElevatedButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(vertical: 16),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(16),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-
-                      const SizedBox(height: 20),
-
-                      // Error Message
-                      if (provider.error != null)
-                        Card(
-                          color: Colors.red.shade50,
-                          child: Padding(
-                            padding: const EdgeInsets.all(16),
-                            child: Row(
-                              children: [
-                                Icon(Icons.error_outline, color: Colors.red.shade700),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Text(
-                                    provider.error!,
-                                    style: TextStyle(color: Colors.red.shade700),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-
-                      const SizedBox(height: 20),
-
-                      // Video Info Card
-                      if (provider.currentVideo != null)
-                        _buildVideoCard(context, provider, theme),
-
-                      const SizedBox(height: 20),
-
-                      // Download Progress
-                      if (provider.downloading)
-                        Card(
-                          elevation: 4,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.all(20),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    CircularProgressIndicator(
-                                      valueColor: AlwaysStoppedAnimation<Color>(
-                                        theme.colorScheme.primary,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 16),
-                                    Expanded(
-                                      child: Text(
-                                        switch (provider.downloadStage) {
-                                          'processing' => 'جاري المعالجة...',
-                                          'downloading' => 'جاري التحميل...',
-                                          _ => 'جاري التحضير...',
-                                        },
-                                        style: theme.textTheme.titleMedium?.copyWith(
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                    ),
-                                    if (provider.downloadStage == 'downloading')
-                                    Text(
-                                      '${(provider.progress * 100).toStringAsFixed(0)}%',
-                                      style: theme.textTheme.titleMedium?.copyWith(
-                                        color: theme.colorScheme.primary,
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 12),
-                                if (provider.downloadStage == 'downloading')
-                                  LinearPercentIndicator(
-                                    lineHeight: 8,
-                                    percent: provider.progress.clamp(0, 1),
-                                    backgroundColor: Colors.grey.shade200,
-                                    progressColor: theme.colorScheme.primary,
-                                    barRadius: const Radius.circular(4),
-                                    animation: true,
-                                    animationDuration: 600,
-                                    animateFromLastPercent: true,
-                                  )
-                                else
-                                  // Size unknown yet, or converting after the download
-                                  ClipRRect(
-                                    borderRadius: BorderRadius.circular(4),
-                                    child: LinearProgressIndicator(
-                                      minHeight: 8,
-                                      backgroundColor: Colors.grey.shade200,
-                                      color: theme.colorScheme.primary,
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPlatformButton(
-    BuildContext context,
-    String platform,
-    IconData icon,
-    Color color,
-  ) {
-    return InkWell(
-      onTap: () => _handleQuickPlatform(platform),
-      borderRadius: BorderRadius.circular(12),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        decoration: BoxDecoration(
-          color: color.withOpacity(0.1),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: color.withOpacity(0.3)),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, color: color, size: 20),
-            const SizedBox(width: 8),
-            Text(
-              platform,
-              style: TextStyle(
-                color: color,
-                fontWeight: FontWeight.bold,
-                fontSize: 14,
-              ),
-            ),
           ],
         ),
       ),
     );
-  }
-
-  Widget _buildVideoCard(
-      BuildContext context, DownloadProvider provider, ThemeData theme) {
-    final video = provider.currentVideo!;
-
-    return Card(
-      elevation: 6,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Container(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              Colors.white,
-              theme.colorScheme.primary.withOpacity(0.05),
-            ],
-          ),
-        ),
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // Thumbnail and Title
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (video.thumbnail != null)
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withOpacity(0.2),
-                            blurRadius: 8,
-                            offset: const Offset(0, 4),
-                          ),
-                        ],
-                      ),
-                      child: CachedNetworkImage(
-                        imageUrl: video.thumbnail!,
-                        width: 140,
-                        height: 100,
-                        fit: BoxFit.cover,
-                        placeholder: (context, url) => Container(
-                          width: 140,
-                          height: 100,
-                          color: Colors.grey.shade200,
-                          child: const Center(
-                            child: CircularProgressIndicator(),
-                          ),
-                        ),
-                        errorWidget: (context, url, error) => Container(
-                          width: 140,
-                          height: 100,
-                          color: Colors.grey.shade200,
-                          child: const Icon(Icons.error),
-                        ),
-                      ),
-                    ),
-                  ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        video.title,
-                        style: theme.textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.bold,
-                          height: 1.3,
-                        ),
-                        maxLines: 3,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      const SizedBox(height: 8),
-                      if ((video.durationSeconds ?? 0) > 0)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            color: theme.colorScheme.primary.withOpacity(0.1),
-                            borderRadius: BorderRadius.circular(20),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.access_time_rounded,
-                                size: 16,
-                                color: theme.colorScheme.primary,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                _formatDuration(video.durationSeconds!),
-                                style: TextStyle(
-                                  color: theme.colorScheme.primary,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-
-            const SizedBox(height: 20),
-
-            // Download buttons: video (with quality choice) or audio only
-            Row(
-              children: [
-                if (video.hasVideo) ...[
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: provider.downloading
-                          ? null
-                          : () => _openDownloadOptions(context, video),
-                      icon: const Icon(Icons.download_rounded),
-                      label: const Text(
-                        'تحميل الفيديو',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      style: ElevatedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                ],
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: provider.downloading
-                        ? null
-                        : () => provider.downloadAudio(
-                              url: _urlController.text.trim(),
-                            ),
-                    icon: const Icon(Icons.music_note_rounded),
-                    label: const Text(
-                      'صوت فقط MP3',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _openDownloadOptions(BuildContext context, VideoInfo video) {
-    showDialog(
-      context: context,
-      builder: (context) => DownloadOptionsDialog(
-        videoInfo: video,
-        videoUrl: _urlController.text.trim(),
-      ),
-    );
-  }
-
-  String _formatDuration(int totalSeconds) {
-    final hours = totalSeconds ~/ 3600;
-    final minutes = (totalSeconds % 3600) ~/ 60;
-    final seconds = totalSeconds % 60;
-    
-    if (hours > 0) {
-      return '${hours.toString().padLeft(2, '0')}:${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
-    }
-    return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
   }
 }

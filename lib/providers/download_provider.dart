@@ -1,339 +1,308 @@
-import 'dart:convert';
-import 'dart:io';
-
+import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
-import 'package:path_provider/path_provider.dart';
-import 'package:share_plus/share_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 
-class VideoInfo {
-  final String title;
-  final String? thumbnail;
-  final int? durationSeconds;
-  final List<VideoFormat> formats;
+import '../models/models.dart';
+import '../services/api.dart';
+import '../services/file_share.dart';
+import '../services/native_bridge.dart';
+import '../utils/format.dart';
 
-  /// Site name from the server, e.g. youtube, instagram, tiktok, other.
-  final String platform;
+export '../models/models.dart';
+export '../services/api.dart' show ApiException;
 
-  /// False for audio-only sources (SoundCloud, podcasts...): only the audio
-  /// download is offered then.
-  final bool hasVideo;
-
-  VideoInfo({
-    required this.title,
-    required this.thumbnail,
-    required this.durationSeconds,
-    required this.formats,
-    this.platform = 'other',
-    this.hasVideo = true,
-  });
-}
-
-class VideoFormat {
-  final String quality;
-  final String container;
-  final bool hasVideo;
-  final bool hasAudio;
-  final String itag;
-
-  /// Estimated size in bytes, 0 when the site does not say.
-  final int filesize;
-
-  VideoFormat({
-    required this.quality,
-    required this.container,
-    required this.hasVideo,
-    required this.hasAudio,
-    required this.itag,
-    this.filesize = 0,
-  });
-}
-
-class DownloadedFile {
-  final String name;
-  final String type; // video | audio
-  final int size;
-  final DateTime date;
-  final String urlPath;
-
-  DownloadedFile({
-    required this.name,
-    required this.type,
-    required this.size,
-    required this.date,
-    required this.urlPath,
-  });
-}
-
+/// Everything the screens show: the download list, the files and folders on
+/// the server, and what the server can do.
 class DownloadProvider extends ChangeNotifier {
-  // اكتشاف المنصة تلقائياً واستخدام الـ URL المناسب
-  String get baseUrl {
-    if (kIsWeb) {
-      return 'http://localhost:3000'; // للويب
-    } else if (Platform.isAndroid) {
-      return 'http://10.0.2.2:3000'; // لـ Android emulator
-    } else if (Platform.isIOS) {
-      return 'http://localhost:3000'; // لـ iOS simulator
-    } else {
-      return 'http://localhost:3000'; // للـ desktop
-    }
-    // على جهاز موبايل حقيقي غيّرها إلى IP جهاز الكمبيوتر على نفس الشبكة
-    // مثال: 'http://192.168.1.10:3000'
-  }
+  DownloadProvider({
+    required String serverUrl,
+    this.pollInterval = const Duration(milliseconds: 900),
+    http.Client? client,
+  })  : _client = client,
+        _api = Api(serverUrl, client: client);
 
-  bool loadingInfo = false;
-  bool downloading = false;
-  double progress = 0;
+  final http.Client? _client;
 
-  /// 'starting' | 'downloading' | 'processing' while a download runs.
-  String? downloadStage;
-  String? error;
+  Api _api;
+  final Duration pollInterval;
+  Timer? _timer;
+  bool _polling = false;
+  bool notificationsEnabled = true;
 
-  VideoInfo? currentVideo;
-  List<DownloadedFile> files = [];
+  List<Job> jobs = [];
+  List<LibraryFile> files = [];
+  List<FolderInfo> folders = [];
+  ServerStatus? status;
+  String? statusError;
+  bool loadingFiles = false;
+  bool filesLoaded = false;
 
-  Future<void> fetchVideoInfo(String url) async {
-    error = null;
-    loadingInfo = true;
+  /// A link that arrived from the share menu, waiting for the home screen.
+  String? pendingSharedText;
+
+  Api get api => _api;
+  String get serverUrl => _api.baseUrl;
+
+  void setServerUrl(String url) {
+    if (url == _api.baseUrl) return;
+    _api = Api(url, client: _client);
+    jobs = [];
+    files = [];
+    folders = [];
+    status = null;
+    filesLoaded = false;
     notifyListeners();
+    refreshAll();
+  }
+
+  Future<void> refreshAll() async {
+    await Future.wait([checkServer(), refreshFiles(), refreshJobs()]);
+  }
+
+  Future<ServerStatus?> checkServer() async {
     try {
-      final response = await http.post(
-        Uri.parse('$baseUrl/api/video/info'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'url': url}),
-      );
+      status = await _api.health();
+      statusError = null;
+    } on ApiException catch (e) {
+      status = null;
+      statusError = e.message;
+    }
+    notifyListeners();
+    return status;
+  }
 
-      if (response.statusCode != 200) {
-        throw Exception(
-          _serverError(response.body) ?? 'فشل في جلب معلومات الفيديو',
-        );
+  // Download list -----------------------------------------------------------
+
+  List<Job> get activeJobs => jobs.where((j) => j.isActive || j.isPaused).toList();
+  List<Job> get finishedJobs => jobs.where((j) => j.isFinished).toList();
+  bool get hasRunning => jobs.any((j) => j.isActive);
+
+  Future<void> refreshJobs() async {
+    try {
+      final fresh = await _api.jobs();
+      _applyJobs(fresh);
+    } catch (_) {}
+  }
+
+  void _applyJobs(List<Job> fresh) {
+    final before = {for (final j in jobs) j.id: j};
+    var newlyDone = false;
+    for (final j in fresh) {
+      final old = before[j.id];
+      if (j.isDone && (old == null || !old.isDone)) {
+        newlyDone = true;
+        if (old != null) _notifyDone(j);
       }
+    }
+    jobs = fresh;
+    notifyListeners();
+    _updateProgressNotification();
+    if (newlyDone) refreshFiles();
+    _ensurePolling();
+  }
 
-      final data = jsonDecode(response.body) as Map<String, dynamic>;
-      final formatsJson = (data['formats'] as List?) ?? [];
-
-      currentVideo = VideoInfo(
-        title: data['title'] ?? 'بدون عنوان',
-        thumbnail: data['thumbnail'] as String?,
-        durationSeconds: int.tryParse('${data['duration']}'),
-        platform: '${data['platform'] ?? 'other'}',
-        hasVideo: data['hasVideo'] != false,
-        formats: formatsJson
-            .map(
-              (f) => VideoFormat(
-                quality: '${f['quality']}',
-                container: '${f['container'] ?? 'mp4'}',
-                hasVideo: f['hasVideo'] == true,
-                hasAudio: f['hasAudio'] == true,
-                itag: '${f['itag']}',
-                filesize: (f['filesize'] as num?)?.toInt() ?? 0,
-              ),
-            )
-            .toList(),
-      );
-    } on SocketException {
-      error = 'تعذر الاتصال بالخادم. تأكد أن الخادم يعمل وأن العنوان صحيح.';
-      currentVideo = null;
-    } catch (e) {
-      error = _message(e);
-      currentVideo = null;
-    } finally {
-      loadingInfo = false;
-      notifyListeners();
+  void _ensurePolling() {
+    final needed = jobs.any((j) => j.isActive);
+    if (needed && _timer == null) {
+      _timer = Timer.periodic(pollInterval, (_) => _poll());
+    } else if (!needed && _timer != null) {
+      _timer!.cancel();
+      _timer = null;
     }
   }
+
+  Future<void> _poll() async {
+    if (_polling) return;
+    _polling = true;
+    try {
+      _applyJobs(await _api.jobs());
+    } catch (_) {
+      // Keep the last list; the next tick tries again.
+    } finally {
+      _polling = false;
+    }
+  }
+
+  void _updateProgressNotification() {
+    if (!notificationsEnabled) return;
+    final running = jobs.where((j) => j.isActive).toList();
+    if (running.isEmpty) {
+      NativeBridge.clearProgress();
+      return;
+    }
+    final first = running.firstWhere((j) => j.isRunning, orElse: () => running.first);
+    final more = running.length > 1 ? '‏ · ‏${running.length} في القائمة' : '';
+    final sizes = first.totalBytes > 0
+        ? '${formatBytes(first.downloadedBytes)} من ${formatBytes(first.totalBytes)}'
+        : (first.isQueued ? 'في الانتظار' : 'جارٍ العمل');
+    NativeBridge.showProgress(
+      title: first.displayTitle,
+      text: '$sizes$more',
+      percent: (first.progress * 100).round(),
+      indeterminate: first.progress <= 0,
+    );
+  }
+
+  void _notifyDone(Job j) {
+    if (!notificationsEnabled) return;
+    NativeBridge.showDone(
+      title: j.isTool ? 'اكتمل العمل' : 'اكتمل التحميل',
+      text: j.file ?? j.displayTitle,
+    );
+  }
+
+  void _addJobs(List<Job> added) {
+    final ids = added.map((j) => j.id).toSet();
+    jobs = [...added, ...jobs.where((j) => !ids.contains(j.id))];
+    notifyListeners();
+    _ensurePolling();
+    _updateProgressNotification();
+  }
+
+  Future<MediaInfo> fetchInfo(String url) => _api.info(url);
+
+  Future<Job> startDownload({
+    required String url,
+    required String mode,
+    String? quality,
+    String? format,
+    String? title,
+    String? thumbnail,
+    String? folder,
+  }) async {
+    final job = await _api.download(
+      url: url,
+      mode: mode,
+      quality: quality,
+      format: format,
+      title: title,
+      thumbnail: thumbnail,
+      folder: folder,
+    );
+    _addJobs([job]);
+    if (folder != null && folder.isNotEmpty) refreshFiles();
+    return job;
+  }
+
+  Future<List<Job>> startMany(List<String> urls, {required String mode, String? quality, String? format, String? folder}) async {
+    final added = await _api.downloadMany(urls: urls, mode: mode, quality: quality, format: format, folder: folder);
+    _addJobs(added);
+    return added;
+  }
+
+  Future<void> _jobAction(Future<void> Function() action) async {
+    await action();
+    await refreshJobs();
+  }
+
+  Future<void> pause(Job j) => _jobAction(() => _api.pauseJob(j.id));
+  Future<void> resume(Job j) => _jobAction(() => _api.resumeJob(j.id));
+  Future<void> remove(Job j) => _jobAction(() => _api.removeJob(j.id));
+  Future<void> pauseAll() => _jobAction(_api.pauseAll);
+  Future<void> resumeAll() => _jobAction(_api.resumeAll);
+  Future<void> clearFinished() => _jobAction(_api.clearFinished);
+
+  // Files -------------------------------------------------------------------
 
   Future<void> refreshFiles() async {
-    try {
-      final response = await http.get(Uri.parse('$baseUrl/api/files'));
-      if (response.statusCode != 200) return;
-
-      final data = jsonDecode(response.body) as Map<String, dynamic>;
-      final videos = (data['videos'] as List? ?? [])
-          .map(
-            (f) => DownloadedFile(
-              name: f['name'],
-              type: 'video',
-              size: f['size'],
-              date: DateTime.parse(f['date']),
-              urlPath: f['path'],
-            ),
-          )
-          .toList();
-
-      final audios = (data['audios'] as List? ?? [])
-          .map(
-            (f) => DownloadedFile(
-              name: f['name'],
-              type: 'audio',
-              size: f['size'],
-              date: DateTime.parse(f['date']),
-              urlPath: f['path'],
-            ),
-          )
-          .toList();
-
-      files = [...videos, ...audios]
-        ..sort((a, b) => b.date.compareTo(a.date));
-      notifyListeners();
-    } catch (_) {}
-  }
-
-  Future<void> downloadVideo({
-    required String url,
-    required String qualityOrItag,
-  }) {
-    return _runDownload(
-      endpoint: '/api/video/download',
-      body: {'url': url, 'quality': qualityOrItag},
-      failureMessage: 'فشل تحميل الفيديو',
-    );
-  }
-
-  /// Downloads only the sound of the video, as MP3 (or 'm4a').
-  Future<void> downloadAudio({required String url, String format = 'mp3'}) {
-    return _runDownload(
-      endpoint: '/api/audio/download',
-      body: {'url': url, 'format': format},
-      failureMessage: 'فشل تحميل الصوت',
-    );
-  }
-
-  /// Starts a download job on the server, then polls it for progress
-  /// until it is done or fails.
-  Future<void> _runDownload({
-    required String endpoint,
-    required Map<String, dynamic> body,
-    required String failureMessage,
-  }) async {
-    if (downloading) return;
-    downloading = true;
-    progress = 0;
-    downloadStage = 'starting';
-    error = null;
+    loadingFiles = true;
     notifyListeners();
-
     try {
-      final response = await http.post(
-        Uri.parse('$baseUrl$endpoint'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode(body),
-      );
-
-      if (response.statusCode != 200 && response.statusCode != 202) {
-        throw Exception(_serverError(response.body) ?? failureMessage);
-      }
-
-      final jobId =
-          (jsonDecode(response.body) as Map<String, dynamic>)['jobId'];
-      if (jobId is! String) {
-        throw Exception(failureMessage);
-      }
-
-      await _pollJob(jobId, failureMessage);
-      await refreshFiles();
-    } on SocketException {
-      error = 'تعذر الاتصال بالخادم. تأكد أن الخادم يعمل وأن العنوان صحيح.';
-    } catch (e) {
-      error = _message(e);
+      final (f, d) = await _api.files();
+      files = f;
+      folders = d;
+      filesLoaded = true;
+    } catch (_) {
     } finally {
-      downloading = false;
-      progress = 0;
-      downloadStage = null;
+      loadingFiles = false;
       notifyListeners();
     }
   }
 
-  Future<void> _pollJob(String jobId, String failureMessage) async {
-    const interval = Duration(milliseconds: 800);
-    const maxConsecutiveFailures = 10;
-    var failures = 0;
-
-    while (true) {
-      await Future.delayed(interval);
-
-      http.Response response;
-      try {
-        response = await http
-            .get(Uri.parse('$baseUrl/api/jobs/$jobId'))
-            .timeout(const Duration(seconds: 10));
-      } catch (_) {
-        // Network hiccup: keep polling, give up after several in a row.
-        if (++failures >= maxConsecutiveFailures) rethrow;
-        continue;
-      }
-
-      if (response.statusCode == 404) {
-        // The server restarted or forgot the job.
-        throw Exception(failureMessage);
-      }
-      if (response.statusCode != 200) {
-        if (++failures >= maxConsecutiveFailures) {
-          throw Exception(failureMessage);
-        }
-        continue;
-      }
-      failures = 0;
-
-      final job = jsonDecode(response.body) as Map<String, dynamic>;
-      final status = job['status'] as String? ?? 'downloading';
-      final value = (job['progress'] as num?)?.toDouble() ?? 0;
-
-      if (status == 'done') {
-        progress = 1;
-        notifyListeners();
-        return;
-      }
-      if (status == 'error') {
-        throw Exception(job['error'] ?? failureMessage);
-      }
-
-      progress = value.clamp(0.0, 1.0);
-      downloadStage = status;
-      notifyListeners();
+  LibraryFile? findFile(String type, String name) {
+    for (final f in files) {
+      if (f.type == type && f.name == name) return f;
     }
-  }
-
-  /// The text of an error without Dart's "Exception: " prefix.
-  String _message(Object e) {
-    final text = e.toString();
-    return text.startsWith('Exception: ') ? text.substring(11) : text;
-  }
-
-  String? _serverError(String body) {
-    try {
-      final data = jsonDecode(body);
-      if (data is Map && data['error'] is String) return data['error'];
-    } catch (_) {}
     return null;
   }
 
-  Future<void> deleteFile(DownloadedFile file) async {
-    try {
-      final response = await http.delete(
-        Uri.parse('$baseUrl/api/files/${file.type}/${file.name}'),
-      );
-      if (response.statusCode == 200) {
-        files.removeWhere((f) => f.name == file.name && f.type == file.type);
-        notifyListeners();
-      }
-    } catch (_) {}
+  Future<LibraryFile> _change(LibraryFile f, Map<String, dynamic> changes) async {
+    final updated = await _api.updateFile(f, changes);
+    await refreshFiles();
+    return updated;
   }
 
-  Future<void> shareFile(DownloadedFile file) async {
-    try {
-      // نحمل الملف إلى مجلد مؤقت ثم نشاركه
-      final dir = await getTemporaryDirectory();
-      final localPath = '${dir.path}/${file.name}';
+  Future<LibraryFile> rename(LibraryFile f, String title) => _change(f, {'title': title});
+  Future<LibraryFile> move(LibraryFile f, String? folder) => _change(f, {'folder': folder});
+  Future<LibraryFile> setPinned(LibraryFile f, bool pinned) => _change(f, {'pinned': pinned});
 
-      final response =
-          await http.get(Uri.parse('$baseUrl${file.urlPath}'));
-      final localFile = File(localPath);
-      await localFile.writeAsBytes(response.bodyBytes);
+  Future<LibraryFile> copy(LibraryFile f) async {
+    final c = await _api.copyFile(f);
+    await refreshFiles();
+    return c;
+  }
 
-      await Share.shareXFiles([XFile(localFile.path)], text: file.name);
-    } catch (_) {}
+  Future<void> delete(LibraryFile f) async {
+    await _api.deleteFile(f);
+    files = files.where((x) => x.key != f.key).toList();
+    notifyListeners();
+    await refreshFiles();
+  }
+
+  Future<LibraryFile> upload(String name, Uint8List bytes, {String? folder}) async {
+    final f = await _api.upload(name, bytes, folder: folder);
+    await refreshFiles();
+    return f;
+  }
+
+  Future<void> createFolder(String name) async {
+    await _api.createFolder(name);
+    await refreshFiles();
+  }
+
+  Future<void> renameFolder(String from, String to) async {
+    await _api.renameFolder(from, to);
+    await refreshFiles();
+  }
+
+  Future<void> deleteFolder(String name) async {
+    await _api.deleteFolder(name);
+    await refreshFiles();
+  }
+
+  String fileUrl(LibraryFile f) => _api.fileUrl(f);
+  String thumbnailUrl(LibraryFile f) => _api.thumbnailUrl(f);
+
+  Future<void> share(LibraryFile f) => shareRemoteFile(fileUrl(f), f.name, text: f.title);
+
+  Future<void> openExternally(LibraryFile f) async {
+    final ok = await launchUrl(Uri.parse(fileUrl(f)), mode: LaunchMode.externalApplication);
+    if (!ok) throw const ApiException('لا يوجد تطبيق يفتح هذا الملف');
+  }
+
+  // Tools -------------------------------------------------------------------
+
+  Future<Job> _runTool(Future<Job> Function() start) async {
+    final job = await start();
+    _addJobs([job]);
+    return job;
+  }
+
+  Future<Waveform> waveform(LibraryFile f, {int points = 120}) => _api.waveform(f, points: points);
+
+  Future<Job> trim(LibraryFile f,
+          {required double start, required double end, bool fadeIn = false, bool fadeOut = false, String purpose = 'clip'}) =>
+      _runTool(() => _api.trim(f, start: start, end: end, fadeIn: fadeIn, fadeOut: fadeOut, purpose: purpose));
+
+  Future<Job> compress(LibraryFile f, {String level = 'medium'}) => _runTool(() => _api.compress(f, level: level));
+  Future<Job> separate(LibraryFile f, {required String remove}) => _runTool(() => _api.separate(f, remove: remove));
+  Future<Job> removeBackground(LibraryFile f) => _runTool(() => _api.removeBackground(f));
+  Future<Job> sticker(LibraryFile f, {bool removeBg = false}) => _runTool(() => _api.sticker(f, removeBg: removeBg));
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
   }
 }
-
-
