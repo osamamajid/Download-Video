@@ -1,5 +1,6 @@
 # Builds the Android APK on GitHub, because building it needs the Android SDK.
-# The APK and the build log go to a draft release: drafts are visible only to
+# Then installs it on an emulator and drives it against the real server.
+# The APK, the build log and the test screenshots go to a draft release: drafts are visible only to
 # people who can push to this repository.
 name: Android APK
 
@@ -36,6 +37,24 @@ jobs:
             flutter test &&
             flutter build apk --release
           } 2>&1 | tee build.log
+      - name: Server tools for the end-to-end test
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install --quiet yt-dlp
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run the APK on an Android emulator against the real server
+        id: e2e
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: bash .github/scripts/android-e2e.sh
       - uses: actions/upload-artifact@v4
         if: success()
         with:
@@ -49,6 +68,7 @@ jobs:
         run: |
           short=${GITHUB_SHA::7}
           files=(build.log)
+          for f in e2e/*.png e2e/logcat.txt e2e/jobs.json server.log; do [ -f "$f" ] && files+=("$f"); done
           apk=build/app/outputs/flutter-apk/app-release.apk
           if [ -f "$apk" ]; then
             cp "$apk" "video-downloader-$short.apk"
