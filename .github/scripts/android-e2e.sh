@@ -42,8 +42,14 @@ ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=3
   -c:v libx264 -preset veryfast -b:v 3M -c:a aac -shortest "site/trip.mp4"
 ffmpeg -loglevel error -y -f lavfi -i "aevalsrc='0.4*sin(2*PI*(220+40*sin(2*PI*0.25*t))*t)|0.3*sin(2*PI*330*t)':s=44100:d=60" \
   -c:a libmp3lame -b:a 192k "site/podcast.mp3"
-(cd site && python3 -m http.server 8090 > ../site.log 2>&1 &)
-(cd backend && npm ci --silent && PORT=3000 DOWNLOADS_DIR="$PWD/../dl" node server.js > ../server.log 2>&1 &)
+(cd backend && npm ci --silent)
+# Background helpers must not hold the step's output open, or the emulator
+# step never ends; they are stopped on exit.
+(cd site && exec python3 -m http.server 8090 </dev/null > ../site.log 2>&1) &
+SITE_PID=$!
+(cd backend && PORT=3000 DOWNLOADS_DIR="$PWD/../dl" exec node server.js </dev/null > ../server.log 2>&1) &
+SERVER_PID=$!
+trap 'kill $SITE_PID $SERVER_PID 2>/dev/null; cp server.log site.log "$OUT"/ 2>/dev/null' EXIT
 for i in $(seq 1 30); do curl -sf localhost:3000/api/health && break; sleep 1; done
 echo
 

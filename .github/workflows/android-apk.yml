@@ -48,6 +48,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - name: Run the APK on an Android emulator against the real server
         id: e2e
+        timeout-minutes: 25
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
