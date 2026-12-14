@@ -2,15 +2,33 @@ const express = require('express');
 const cors = require('cors');
 const fs = require('fs-extra');
 const path = require('path');
-const ytdl = require('@distube/ytdl-core');
-const ffmpeg = require('fluent-ffmpeg');
-const { exec } = require('child_process');
+const crypto = require('crypto');
+const { execFile, spawn } = require('child_process');
 const { promisify } = require('util');
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// yt-dlp does all the downloading, so the app works with every site yt-dlp
+// supports (YouTube, Facebook, Instagram, TikTok, X, Snapchat, Vimeo, Reddit,
+// SoundCloud and well over a thousand more). Path or name of the binary:
+const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
+
+// Some sites (Instagram, Facebook, private or age-restricted videos) only work
+// for a signed-in user. Point one of these at your browser's cookies:
+//   YTDLP_COOKIES=/path/to/cookies.txt
+//   YTDLP_COOKIES_FROM_BROWSER=chrome   (or firefox, edge, safari, ...)
+function cookieArgs() {
+  if (process.env.YTDLP_COOKIES) {
+    return ['--cookies', process.env.YTDLP_COOKIES];
+  }
+  if (process.env.YTDLP_COOKIES_FROM_BROWSER) {
+    return ['--cookies-from-browser', process.env.YTDLP_COOKIES_FROM_BROWSER];
+  }
+  return [];
+}
 
 // Middleware
 app.use(cors());
@@ -29,540 +47,527 @@ const AUDIOS_DIR = path.join(DOWNLOADS_DIR, 'audios');
 // Serve downloaded files
 app.use('/downloads', express.static(DOWNLOADS_DIR));
 
-// Detect platform from URL
-function detectPlatform(url) {
-  if (url.includes('youtube.com') || url.includes('youtu.be')) {
-    return 'youtube';
-  } else if (url.includes('facebook.com') || url.includes('fb.com') || url.includes('fb.watch')) {
-    return 'facebook';
-  } else if (url.includes('twitter.com') || url.includes('x.com')) {
-    return 'twitter';
-  } else if (url.includes('instagram.com')) {
-    return 'instagram';
-  } else if (url.includes('tiktok.com')) {
-    return 'tiktok';
-  } else if (url.includes('linkedin.com')) {
-    return 'linkedin';
-  } else if (url.includes('vimeo.com')) {
-    return 'vimeo';
+// ---------------------------------------------------------------------------
+// Links
+// ---------------------------------------------------------------------------
+
+// Apps share text like "Watch this! https://vm.tiktok.com/abc/", so take the
+// first link out of whatever was pasted. Only http(s) links are accepted.
+function extractUrl(text) {
+  if (typeof text !== 'string') return null;
+  const match = text.match(/https?:\/\/[^\s<>"']+/i) || text.match(/(?:^|\s)(www\.[^\s<>"']+)/i);
+  if (!match) return null;
+  let candidate = (match[1] || match[0]).trim();
+  if (!/^https?:\/\//i.test(candidate)) candidate = `https://${candidate}`;
+  candidate = candidate.replace(/[),.!?،]+$/, '');
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+// A readable name for the site, for display only. yt-dlp decides what it can
+// download, not this list.
+function detectPlatform(url, extractor) {
+  const host = (() => {
+    try {
+      return new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+    } catch {
+      return '';
+    }
+  })();
+  const known = [
+    [/(^|\.)(youtube\.com|youtu\.be)$/, 'youtube'],
+    [/(^|\.)(facebook\.com|fb\.com|fb\.watch)$/, 'facebook'],
+    [/(^|\.)instagram\.com$/, 'instagram'],
+    [/(^|\.)tiktok\.com$/, 'tiktok'],
+    [/(^|\.)(twitter\.com|x\.com)$/, 'twitter'],
+    [/(^|\.)snapchat\.com$/, 'snapchat'],
+    [/(^|\.)threads\.(net|com)$/, 'threads'],
+    [/(^|\.)linkedin\.com$/, 'linkedin'],
+    [/(^|\.)vimeo\.com$/, 'vimeo'],
+    [/(^|\.)(reddit\.com|redd\.it)$/, 'reddit'],
+    [/(^|\.)(pinterest\.[a-z.]+|pin\.it)$/, 'pinterest'],
+    [/(^|\.)twitch\.tv$/, 'twitch'],
+    [/(^|\.)dailymotion\.com$/, 'dailymotion'],
+    [/(^|\.)soundcloud\.com$/, 'soundcloud'],
+  ];
+  for (const [pattern, name] of known) {
+    if (pattern.test(host)) return name;
+  }
+  if (extractor && extractor.toLowerCase() !== 'generic') {
+    return extractor.toLowerCase();
   }
   return 'other';
 }
 
-// Get video info using yt-dlp (for all platforms)
-async function getVideoInfoWithYtDlp(url) {
+// Turns yt-dlp's English error output into a message the app can show.
+function friendlyError(stderr) {
+  const text = String(stderr || '');
+  const lastLine = text.trim().split('\n').filter(Boolean).pop() || '';
+  const rules = [
+    [/Unsupported URL/i, 'هذا الرابط غير مدعوم. انسخ رابط الفيديو نفسه وليس رابط الصفحة الرئيسية أو الحساب.'],
+    [/Sign in to confirm you.?re not a bot/i, 'يوتيوب طلب التحقق. شغّل الخادم مع ملف كوكيز (YTDLP_COOKIES) أو حدّث yt-dlp بالأمر: yt-dlp -U'],
+    [/private|login required|log in|sign in|cookies|authentication|age.?restricted|inappropriate for some users|confirm your age/i, 'هذا الفيديو خاص أو يحتاج تسجيل دخول. يمكن تحميله فقط إذا شغّلت الخادم مع كوكيز حسابك (YTDLP_COOKIES).'],
+    [/Video unavailable|has been removed|not available|HTTP Error 404|does not exist|deleted/i, 'الفيديو غير متاح أو تم حذفه.'],
+    [/No video formats found|no video in this|There is no video|No media found/i, 'لا يوجد فيديو في هذا الرابط.'],
+    [/HTTP Error 429|Too Many Requests|rate.?limit/i, 'الموقع رفض الطلبات مؤقتًا لكثرتها. حاول بعد قليل.'],
+    [/geo.?restrict|not available in your country/i, 'هذا الفيديو غير متاح في بلدك.'],
+    [/ffmpeg|ffprobe/i, 'برنامج ffmpeg غير مثبت على الخادم، وهو مطلوب لدمج الصوت مع الفيديو ولتحويل الصوت إلى MP3.'],
+    [/Unable to download webpage|getaddrinfo|timed out|Connection|Network is unreachable|Name or service not known/i, 'تعذر الاتصال بالموقع. تأكد من الإنترنت على جهاز الخادم ثم حاول مرة أخرى.'],
+  ];
+  for (const [pattern, message] of rules) {
+    if (pattern.test(text)) return message;
+  }
+  return lastLine ? `فشل التحميل: ${lastLine.replace(/^ERROR:\s*/, '')}` : 'فشل التحميل';
+}
+
+class YtDlpError extends Error {
+  constructor(stderr) {
+    super(friendlyError(stderr));
+    this.details = String(stderr || '').trim();
+  }
+}
+
+let ytDlpVersion = null;
+async function ensureYtDlp() {
+  if (ytDlpVersion) return ytDlpVersion;
   try {
-    // Check if yt-dlp is installed
-    try {
-      await execAsync('yt-dlp --version');
-    } catch {
-      throw new Error('yt-dlp غير مثبت. يرجى تثبيته من https://github.com/yt-dlp/yt-dlp');
-    }
+    const { stdout } = await execFileAsync(YTDLP, ['--version']);
+    ytDlpVersion = stdout.trim();
+    return ytDlpVersion;
+  } catch {
+    throw new Error('yt-dlp غير مثبت على الخادم. ثبّته من https://github.com/yt-dlp/yt-dlp ثم أعد تشغيل الخادم.');
+  }
+}
 
-    const command = `yt-dlp --dump-json --no-warnings "${url}"`;
-    const { stdout } = await execAsync(command);
-    const info = JSON.parse(stdout);
+async function hasFfmpeg() {
+  try {
+    await execFileAsync('ffmpeg', ['-version']);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-    const formats = [];
-    if (info.formats) {
-      info.formats.forEach(format => {
-        if (format.vcodec !== 'none' || format.acodec !== 'none') {
-          formats.push({
-            itag: format.format_id || format.format,
-            quality: format.resolution || format.height + 'p' || format.quality || 'unknown',
-            container: format.ext || 'mp4',
-            hasVideo: format.vcodec !== 'none',
-            hasAudio: format.acodec !== 'none',
-            filesize: format.filesize || 0,
-            url: format.url || url
-          });
-        }
-      });
-    }
+// ---------------------------------------------------------------------------
+// Video info
+// ---------------------------------------------------------------------------
 
-    return {
-      title: info.title || 'بدون عنوان',
-      thumbnail: info.thumbnail || info.thumbnails?.[0]?.url,
-      duration: info.duration || 0,
-      formats: formats.length > 0 ? formats : [{
-        itag: 'best',
-        quality: 'أفضل جودة',
-        container: info.ext || 'mp4',
+// Quality choices the app shows. Each one is a "q" code the download endpoint
+// turns into a yt-dlp format, so picking 720p always gives video with sound,
+// even on sites (like YouTube) that keep video and audio in separate files.
+function buildQualityOptions(info) {
+  const formats = (info.formats || []).filter(f => f.ext !== 'mhtml' && f.format_note !== 'storyboard');
+  const isVideo = f => f.vcodec && f.vcodec !== 'none';
+  const isAudioOnly = f => (!f.vcodec || f.vcodec === 'none') && f.acodec && f.acodec !== 'none';
+  const size = f => f.filesize || f.filesize_approx || 0;
+
+  const bestAudio = formats.filter(isAudioOnly).sort((a, b) => (b.abr || 0) - (a.abr || 0))[0];
+  const hasVideo = formats.length === 0 ? Boolean(info.vcodec !== 'none') : formats.some(f => isVideo(f) || !f.vcodec);
+  const audioOnlySource = formats.length > 0 && formats.every(f => f.vcodec === 'none');
+
+  if (audioOnlySource || !hasVideo) {
+    return { options: [], hasVideo: false };
+  }
+
+  const byHeight = new Map();
+  for (const f of formats.filter(isVideo)) {
+    if (!f.height) continue;
+    const current = byHeight.get(f.height);
+    if (!current || size(f) > size(current)) byHeight.set(f.height, f);
+  }
+
+  const options = [
+    {
+      itag: 'best',
+      quality: 'أفضل جودة',
+      container: 'mp4',
+      hasVideo: true,
+      hasAudio: true,
+      filesize: 0,
+    },
+  ];
+
+  [...byHeight.keys()]
+    .sort((a, b) => b - a)
+    .forEach(height => {
+      const f = byHeight.get(height);
+      const needsAudio = !f.acodec || f.acodec === 'none';
+      options.push({
+        itag: `h${height}`,
+        quality: `${height}p`,
+        container: 'mp4',
         hasVideo: true,
         hasAudio: true,
-        filesize: info.filesize || 0,
-        url: url
-      }],
-      platform: detectPlatform(url)
-    };
-  } catch (error) {
-    console.error('yt-dlp error:', error);
-    throw error;
-  }
+        filesize: size(f) + (needsAudio && bestAudio ? size(bestAudio) : 0),
+      });
+    });
+
+  return { options, hasVideo: true };
 }
 
-// Get video info
+async function getVideoInfo(url) {
+  await ensureYtDlp();
+  let stdout;
+  try {
+    ({ stdout } = await execFileAsync(
+      YTDLP,
+      ['--dump-single-json', '--no-warnings', '--no-playlist', '--playlist-items', '1', ...cookieArgs(), '--', url],
+      { maxBuffer: 128 * 1024 * 1024, timeout: 2 * 60 * 1000 }
+    ));
+  } catch (error) {
+    throw new YtDlpError(error.stderr || error.message);
+  }
+
+  let info = JSON.parse(stdout);
+  // Posts with several videos (Instagram carousels, X threads) come back as a
+  // playlist: use the first video.
+  if (info._type === 'playlist') {
+    const first = (info.entries || []).find(Boolean);
+    if (!first) throw new Error('لا يوجد فيديو في هذا الرابط.');
+    info = { ...first, title: first.title || info.title };
+  }
+
+  const { options, hasVideo } = buildQualityOptions(info);
+  return {
+    title: info.title || info.fulltitle || 'بدون عنوان',
+    thumbnail: info.thumbnail || info.thumbnails?.[info.thumbnails.length - 1]?.url || null,
+    duration: Math.round(info.duration || 0),
+    uploader: info.uploader || info.channel || null,
+    platform: detectPlatform(url, info.extractor_key),
+    hasVideo,
+    formats: options,
+    url,
+  };
+}
+
 app.post('/api/video/info', async (req, res) => {
+  const url = extractUrl(req.body?.url);
+  if (!url) {
+    return res.status(400).json({ error: 'الصق رابطًا صحيحًا يبدأ بـ http أو https.' });
+  }
   try {
-    const { url } = req.body;
-    
-    if (!url) {
-      return res.status(400).json({ error: 'URL is required' });
-    }
-
-    const platform = detectPlatform(url);
-
-    // Use ytdl-core for YouTube (faster and more reliable)
-    if (platform === 'youtube' && ytdl.validateURL(url)) {
-      try {
-        const info = await ytdl.getInfo(url, {
-          requestOptions: {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            }
-          }
-        });
-        
-        const formats = info.formats
-          .filter(format => format.hasVideo || format.hasAudio)
-          .map(format => ({
-            itag: format.itag,
-            quality: format.qualityLabel || format.audioQuality || format.quality || 'unknown',
-            container: format.container || 'mp4',
-            hasVideo: format.hasVideo || false,
-            hasAudio: format.hasAudio || false,
-            filesize: format.contentLength || 0,
-            url: format.url
-          }));
-
-        return res.json({
-          title: info.videoDetails.title,
-          thumbnail: info.videoDetails.thumbnails[0]?.url || info.videoDetails.thumbnails[info.videoDetails.thumbnails.length - 1]?.url,
-          duration: info.videoDetails.lengthSeconds,
-          formats: formats,
-          platform: 'youtube'
-        });
-      } catch (error) {
-        console.error('YouTube ytdl-core error, trying yt-dlp:', error);
-        // Fallback to yt-dlp if ytdl-core fails
-        const info = await getVideoInfoWithYtDlp(url);
-        return res.json(info);
-      }
-    }
-
-    // Use yt-dlp for all other platforms
-    try {
-      const info = await getVideoInfoWithYtDlp(url);
-      return res.json(info);
-    } catch (error) {
-      console.error('Error getting video info:', error);
-      throw new Error(`فشل في جلب معلومات الفيديو: ${error.message}`);
-    }
-
+    res.json(await getVideoInfo(url));
   } catch (error) {
-    console.error('Error getting video info:', error);
-    res.status(500).json({ error: error.message });
+    console.error('Error getting video info:', error.details || error);
+    res.status(422).json({ error: error.message });
   }
 });
 
-// Download video using yt-dlp
-async function downloadWithYtDlp(url, outputPath, quality = 'best') {
-  try {
-    // Check if yt-dlp is installed
-    try {
-      await execAsync('yt-dlp --version');
-    } catch {
-      throw new Error('yt-dlp غير مثبت');
-    }
+// ---------------------------------------------------------------------------
+// Download jobs
+//
+// Downloads run in the background. POST /api/video/download and
+// POST /api/audio/download answer at once with a jobId, and the app polls
+// GET /api/jobs/:id for status and progress until the job is done.
+// ---------------------------------------------------------------------------
 
-    let command = `yt-dlp -f "${quality}" -o "${outputPath}" --no-warnings "${url}"`;
-    
-    // If quality is an itag, use it directly
-    if (quality === 'best' || quality === 'worst') {
-      command = `yt-dlp -f "${quality}" -o "${outputPath}" --no-warnings "${url}"`;
-    } else {
-      command = `yt-dlp -f "${quality}" -o "${outputPath}" --no-warnings "${url}"`;
-    }
+const jobs = new Map();
+const JOB_TTL_MS = 60 * 60 * 1000; // forget finished jobs after an hour
 
-    await execAsync(command);
-    return true;
-  } catch (error) {
-    console.error('yt-dlp download error:', error);
-    throw error;
+function createJob(type) {
+  const id = crypto.randomUUID();
+  const job = {
+    id,
+    type, // video | audio
+    status: 'starting', // starting | downloading | processing | done | error
+    progress: 0, // 0..1
+    file: null,
+    path: null,
+    size: null,
+    error: null,
+    createdAt: Date.now(),
+    finishedAt: null,
+  };
+  jobs.set(id, job);
+  return job;
+}
+
+function updateJob(job, fields) {
+  Object.assign(job, fields);
+  if (job.status === 'done' || job.status === 'error') {
+    job.finishedAt = Date.now();
   }
 }
 
-// Download video
-app.post('/api/video/download', async (req, res) => {
-  try {
-    const { url, quality, format } = req.body;
-    
-    if (!url) {
-      return res.status(400).json({ error: 'URL is required' });
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, job] of jobs) {
+    if (job.finishedAt && now - job.finishedAt > JOB_TTL_MS) {
+      jobs.delete(id);
     }
-
-    const platform = detectPlatform(url);
-    let title = 'video';
-    let outputPath;
-
-    // Get video title first
-    try {
-      if (platform === 'youtube' && ytdl.validateURL(url)) {
-        const info = await ytdl.getInfo(url);
-        title = info.videoDetails.title.replace(/[^a-z0-9]/gi, '_').substring(0, 100);
-      } else {
-        const info = await getVideoInfoWithYtDlp(url);
-        title = info.title.replace(/[^a-z0-9]/gi, '_').substring(0, 100);
-      }
-    } catch (error) {
-      console.error('Error getting title:', error);
-    }
-
-    const timestamp = Date.now();
-    const ext = format || 'mp4';
-    outputPath = path.join(VIDEOS_DIR, `${title}_${timestamp}.${ext}`);
-
-    // Download based on platform
-    if (platform === 'youtube' && ytdl.validateURL(url)) {
-      try {
-        const info = await ytdl.getInfo(url, {
-          requestOptions: {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            }
-          }
-        });
-        
-        let selectedFormat;
-        if (quality) {
-          selectedFormat = info.formats.find(f => 
-            f.qualityLabel === quality || f.itag === parseInt(quality)
-          );
-        }
-        
-        if (!selectedFormat) {
-          selectedFormat = info.formats
-            .filter(f => f.hasVideo && f.hasAudio && f.container === 'mp4')
-            .sort((a, b) => {
-              const aQuality = parseInt(a.qualityLabel) || 0;
-              const bQuality = parseInt(b.qualityLabel) || 0;
-              return bQuality - aQuality;
-            })[0];
-        }
-        
-        if (!selectedFormat) {
-          selectedFormat = info.formats
-            .filter(f => f.hasVideo)
-            .sort((a, b) => {
-              const aQuality = parseInt(a.qualityLabel) || 0;
-              const bQuality = parseInt(b.qualityLabel) || 0;
-              return bQuality - aQuality;
-            })[0];
-        }
-
-        if (!selectedFormat) {
-          return res.status(400).json({ error: 'لا توجد جودة متاحة للتحميل' });
-        }
-
-        const videoStream = ytdl(url, { 
-          format: selectedFormat,
-          quality: 'highest',
-          filter: 'audioandvideo'
-        });
-        
-        const writeStream = fs.createWriteStream(outputPath);
-        
-        videoStream.pipe(writeStream);
-        
-        videoStream.on('progress', (chunkLength, downloaded, total) => {
-          const percent = (downloaded / total) * 100;
-          console.log(`Download progress: ${percent.toFixed(2)}%`);
-        });
-
-        videoStream.on('error', (error) => {
-          console.error('Video stream error:', error);
-          if (!res.headersSent) {
-            res.status(500).json({ error: `خطأ في تحميل الفيديو: ${error.message}` });
-          }
-        });
-
-        writeStream.on('finish', () => {
-          if (!res.headersSent) {
-            res.json({
-              success: true,
-              file: path.basename(outputPath),
-              path: `/downloads/videos/${path.basename(outputPath)}`,
-              size: fs.statSync(outputPath).size
-            });
-          }
-        });
-
-        writeStream.on('error', (error) => {
-          console.error('Write stream error:', error);
-          if (!res.headersSent) {
-            res.status(500).json({ error: `خطأ في حفظ الملف: ${error.message}` });
-          }
-        });
-
-        return; // Don't continue to yt-dlp
-      } catch (error) {
-        console.error('YouTube ytdl-core download error, trying yt-dlp:', error);
-        // Fallback to yt-dlp
-      }
-    }
-
-    // Use yt-dlp for all platforms (including YouTube fallback)
-    try {
-      const qualityParam = quality || 'best';
-      await downloadWithYtDlp(url, outputPath, qualityParam);
-      
-      if (fs.existsSync(outputPath)) {
-        res.json({
-          success: true,
-          file: path.basename(outputPath),
-          path: `/downloads/videos/${path.basename(outputPath)}`,
-          size: fs.statSync(outputPath).size
-        });
-      } else {
-        res.status(500).json({ error: 'فشل في تحميل الفيديو' });
-      }
-    } catch (error) {
-      console.error('Download error:', error);
-      res.status(500).json({ error: `خطأ في التحميل: ${error.message}` });
-    }
-
-  } catch (error) {
-    console.error('Error downloading video:', error);
-    res.status(500).json({ error: error.message });
   }
+}, 10 * 60 * 1000).unref();
+
+// Files that are still being written, or intermediate pieces yt-dlp merges.
+function isPartialFile(name) {
+  return (
+    name.endsWith('.part') ||
+    name.endsWith('.ytdl') ||
+    name.endsWith('.temp') ||
+    name.includes('.part-Frag') ||
+    name.startsWith('temp_') ||
+    /\.f[0-9a-z_-]+\.[a-z0-9]+$/i.test(name)
+  );
+}
+
+// Every file of a job ends in "-<tag>.<ext>", so it can be found again
+// whatever title and extension yt-dlp gave it.
+function findOutputFile(dir, tag) {
+  const marker = `-${tag}.`;
+  const matches = fs
+    .readdirSync(dir)
+    .filter(name => name.includes(marker) && !isPartialFile(name))
+    .map(name => ({ name, size: fs.statSync(path.join(dir, name)).size }))
+    .sort((a, b) => b.size - a.size);
+  return matches[0] ? path.join(dir, matches[0].name) : null;
+}
+
+function removeJobLeftovers(dir, tag) {
+  const marker = `-${tag}.`;
+  for (const name of fs.readdirSync(dir)) {
+    if (name.includes(marker) && isPartialFile(name)) {
+      fs.removeSync(path.join(dir, name));
+    }
+  }
+}
+
+function finishJob(job, filePath, publicDir) {
+  updateJob(job, {
+    status: 'done',
+    progress: 1,
+    file: path.basename(filePath),
+    path: `/downloads/${publicDir}/${encodeURIComponent(path.basename(filePath))}`,
+    size: fs.statSync(filePath).size,
+  });
+}
+
+// Output template: the title (cut to 80 bytes) plus the job tag.
+function outputTemplate(dir, tag) {
+  return path.join(dir, `%(title).80B-${tag}.%(ext)s`);
+}
+
+// Runs yt-dlp and reports progress from its output.
+// streamCount: how many files yt-dlp downloads in a row (2 for "video+audio"),
+// so the overall progress does not jump back to 0 for the second file.
+function runYtDlp(args, job, streamCount = 1) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(YTDLP, ['--newline', '--no-warnings', '--no-playlist', '--windows-filenames', ...cookieArgs(), ...args]);
+    let streamIndex = -1;
+    let stderr = '';
+    let buffer = '';
+
+    const handleLine = line => {
+      if (line.startsWith('[download] Destination:')) {
+        streamIndex = Math.min(streamIndex + 1, streamCount - 1);
+        return;
+      }
+      const match = line.match(/^\[download\]\s+([\d.]+)%/);
+      if (match) {
+        const index = Math.max(streamIndex, 0);
+        const percent = parseFloat(match[1]) / 100;
+        const overall = Math.min(1, (index + percent) / streamCount);
+        updateJob(job, {
+          status: 'downloading',
+          progress: Math.max(job.progress, overall),
+        });
+        return;
+      }
+      if (/^\[(ExtractAudio|Merger|VideoConvertor|VideoRemuxer|FixupM3u8|FixupM4a|ffmpeg)\]/.test(line)) {
+        updateJob(job, { status: 'processing', progress: 1 });
+      }
+    };
+
+    child.stdout.on('data', chunk => {
+      buffer += chunk.toString();
+      const lines = buffer.split(/\r?\n|\r/);
+      buffer = lines.pop();
+      lines.forEach(handleLine);
+    });
+    child.stderr.on('data', chunk => {
+      stderr += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('close', code => {
+      if (buffer) handleLine(buffer);
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new YtDlpError(stderr || `yt-dlp exited with code ${code}`));
+      }
+    });
+  });
+}
+
+// Turns the quality the app picked into a yt-dlp format selector.
+//   best  -> best video + best audio, merged
+//   h720  -> best video up to 720p + best audio, merged
+//   other -> a raw yt-dlp format id, with audio added when it has none
+function formatSelector(quality) {
+  const q = quality == null ? 'best' : String(quality).trim();
+  if (q === '' || q === 'best') {
+    return 'bv*+ba/b';
+  }
+  const height = q.match(/^h(\d{2,4})$|^(\d{2,4})p$/i);
+  if (height) {
+    const h = height[1] || height[2];
+    return `bv*[height<=${h}]+ba/b[height<=${h}]/bv*+ba/b`;
+  }
+  if (/^[\w.\-=]+$/.test(q)) {
+    return `${q}+ba/${q}`;
+  }
+  return null;
+}
+
+async function runVideoJob(job, url, quality) {
+  const selector = formatSelector(quality);
+  if (!selector) throw new Error('الجودة المختارة غير صحيحة');
+  await ensureYtDlp();
+  const tag = job.id.slice(0, 8);
+  updateJob(job, { status: 'downloading' });
+
+  try {
+    await runYtDlp(
+      [
+        '-f', selector,
+        // Prefer MP4/M4A so the file plays on every phone.
+        '-S', 'res,ext:mp4:m4a',
+        '--merge-output-format', 'mp4/mkv',
+        '-o', outputTemplate(VIDEOS_DIR, tag),
+        '--', url,
+      ],
+      job,
+      selector.includes('+') ? 2 : 1
+    );
+  } finally {
+    removeJobLeftovers(VIDEOS_DIR, tag);
+  }
+
+  const outputPath = findOutputFile(VIDEOS_DIR, tag);
+  if (!outputPath) {
+    throw new Error('فشل في تحميل الفيديو');
+  }
+  finishJob(job, outputPath, 'videos');
+}
+
+const AUDIO_FORMATS = ['mp3', 'm4a'];
+
+async function runAudioJob(job, url, audioFormat) {
+  await ensureYtDlp();
+  const tag = job.id.slice(0, 8);
+  updateJob(job, { status: 'downloading' });
+
+  try {
+    await runYtDlp(
+      [
+        '-f', 'ba/b',
+        '-x',
+        '--audio-format', audioFormat,
+        '--audio-quality', '0',
+        '-o', outputTemplate(AUDIOS_DIR, tag),
+        '--', url,
+      ],
+      job
+    );
+  } finally {
+    removeJobLeftovers(AUDIOS_DIR, tag);
+  }
+
+  const outputPath = findOutputFile(AUDIOS_DIR, tag);
+  if (!outputPath) {
+    throw new Error('فشل في تحميل الصوت');
+  }
+  finishJob(job, outputPath, 'audios');
+}
+
+function startJob(type, runner) {
+  const job = createJob(type);
+  runner(job).catch(error => {
+    console.error(`Error in ${type} download job:`, error.details || error);
+    updateJob(job, { status: 'error', error: error.message });
+  });
+  return job;
+}
+
+// Start a video download
+app.post('/api/video/download', (req, res) => {
+  const url = extractUrl(req.body?.url);
+  if (!url) {
+    return res.status(400).json({ error: 'الصق رابطًا صحيحًا يبدأ بـ http أو https.' });
+  }
+  const { quality } = req.body;
+  if (!formatSelector(quality)) {
+    return res.status(400).json({ error: 'الجودة المختارة غير صحيحة' });
+  }
+  const job = startJob('video', job => runVideoJob(job, url, quality));
+  res.status(202).json({ jobId: job.id, status: job.status });
 });
 
-// Download audio only
-app.post('/api/audio/download', async (req, res) => {
-  try {
-    const { url } = req.body;
-    
-    if (!url) {
-      return res.status(400).json({ error: 'URL is required' });
-    }
-
-    const platform = detectPlatform(url);
-    let title = 'audio';
-    const timestamp = Date.now();
-    const outputPath = path.join(AUDIOS_DIR, `${title}_${timestamp}.mp3`);
-    const tempPath = path.join(AUDIOS_DIR, `temp_${timestamp}.m4a`);
-
-    // Get title
-    try {
-      if (platform === 'youtube' && ytdl.validateURL(url)) {
-        const info = await ytdl.getInfo(url);
-        title = info.videoDetails.title.replace(/[^a-z0-9]/gi, '_').substring(0, 100);
-      } else {
-        const info = await getVideoInfoWithYtDlp(url);
-        title = info.title.replace(/[^a-z0-9]/gi, '_').substring(0, 100);
-      }
-    } catch (error) {
-      console.error('Error getting title:', error);
-    }
-
-    // Use yt-dlp for audio (works for all platforms)
-    try {
-      const finalOutputPath = path.join(AUDIOS_DIR, `${title}_${timestamp}.mp3`);
-      const command = `yt-dlp -f "bestaudio" -x --audio-format mp3 -o "${finalOutputPath}" --no-warnings "${url}"`;
-      
-      await execAsync(command);
-      
-      if (fs.existsSync(finalOutputPath)) {
-        res.json({
-          success: true,
-          file: path.basename(finalOutputPath),
-          path: `/downloads/audios/${path.basename(finalOutputPath)}`,
-          size: fs.statSync(finalOutputPath).size
-        });
-      } else {
-        // Try alternative format
-        const altCommand = `yt-dlp -f "bestaudio" -x --audio-format m4a -o "${tempPath}" --no-warnings "${url}"`;
-        await execAsync(altCommand);
-        
-        if (fs.existsSync(tempPath)) {
-          // Convert to MP3 using ffmpeg
-          ffmpeg(tempPath)
-            .toFormat('mp3')
-            .audioBitrate(128)
-            .on('end', () => {
-              try {
-                fs.removeSync(tempPath);
-                if (!res.headersSent && fs.existsSync(outputPath)) {
-                  res.json({
-                    success: true,
-                    file: path.basename(outputPath),
-                    path: `/downloads/audios/${path.basename(outputPath)}`,
-                    size: fs.statSync(outputPath).size
-                  });
-                }
-              } catch (err) {
-                console.error('Error cleaning up temp file:', err);
-              }
-            })
-            .on('error', (err) => {
-              console.error('FFmpeg error:', err);
-              if (fs.existsSync(tempPath)) {
-                const fallbackPath = outputPath.replace('.mp3', '.m4a');
-                fs.moveSync(tempPath, fallbackPath);
-                if (!res.headersSent) {
-                  res.json({
-                    success: true,
-                    file: path.basename(fallbackPath),
-                    path: `/downloads/audios/${path.basename(fallbackPath)}`,
-                    size: fs.statSync(fallbackPath).size
-                  });
-                }
-              }
-            })
-            .save(outputPath);
-        } else {
-          res.status(500).json({ error: 'فشل في تحميل الصوت' });
-        }
-      }
-    } catch (error) {
-      console.error('Audio download error:', error);
-      
-      // Fallback to ytdl-core for YouTube only
-      if (platform === 'youtube' && ytdl.validateURL(url)) {
-        try {
-          const info = await ytdl.getInfo(url);
-          const audioFormat = ytdl.chooseFormat(info.formats, { 
-            quality: 'highestaudio',
-            filter: 'audioonly'
-          });
-          
-          if (!audioFormat) {
-            return res.status(400).json({ error: 'لا يوجد تنسيق صوت متاح' });
-          }
-
-          const audioStream = ytdl(url, { 
-            format: audioFormat,
-            quality: 'highestaudio',
-            filter: 'audioonly'
-          });
-          const writeStream = fs.createWriteStream(tempPath);
-          
-          audioStream.pipe(writeStream);
-          
-          audioStream.on('error', (error) => {
-            console.error('Audio stream error:', error);
-            if (!res.headersSent) {
-              res.status(500).json({ error: `خطأ في تحميل الصوت: ${error.message}` });
-            }
-          });
-
-          writeStream.on('finish', () => {
-            if (!fs.existsSync(tempPath)) {
-              if (!res.headersSent) {
-                return res.status(500).json({ error: 'فشل في تحميل الملف المؤقت' });
-              }
-              return;
-            }
-            
-            ffmpeg(tempPath)
-              .toFormat('mp3')
-              .audioBitrate(128)
-              .on('end', () => {
-                try {
-                  fs.removeSync(tempPath);
-                  if (!res.headersSent && fs.existsSync(outputPath)) {
-                    res.json({
-                      success: true,
-                      file: path.basename(outputPath),
-                      path: `/downloads/audios/${path.basename(outputPath)}`,
-                      size: fs.statSync(outputPath).size
-                    });
-                  }
-                } catch (err) {
-                  console.error('Error cleaning up temp file:', err);
-                }
-              })
-              .on('error', (err) => {
-                console.error('FFmpeg error:', err);
-                try {
-                  const fallbackPath = outputPath.replace('.mp3', '.m4a');
-                  if (fs.existsSync(tempPath)) {
-                    fs.moveSync(tempPath, fallbackPath);
-                    if (!res.headersSent) {
-                      res.json({
-                        success: true,
-                        file: path.basename(fallbackPath),
-                        path: `/downloads/audios/${path.basename(fallbackPath)}`,
-                        size: fs.statSync(fallbackPath).size
-                      });
-                    }
-                  }
-                } catch (moveErr) {
-                  console.error('Error moving temp file:', moveErr);
-                  if (!res.headersSent) {
-                    res.status(500).json({ error: 'فشل في تحويل الصوت' });
-                  }
-                }
-              })
-              .save(outputPath);
-          });
-
-          writeStream.on('error', (error) => {
-            console.error('Write stream error:', error);
-            if (!res.headersSent) {
-              res.status(500).json({ error: `خطأ في حفظ الملف: ${error.message}` });
-            }
-          });
-        } catch (error) {
-          if (!res.headersSent) {
-            res.status(500).json({ error: `خطأ في تحميل الصوت: ${error.message}` });
-          }
-        }
-      } else {
-        if (!res.headersSent) {
-          res.status(500).json({ error: `خطأ في تحميل الصوت: ${error.message}` });
-        }
-      }
-    }
-
-  } catch (error) {
-    console.error('Error downloading audio:', error);
-    res.status(500).json({ error: error.message });
+// Start an audio-only download (MP3 by default, or M4A)
+app.post('/api/audio/download', (req, res) => {
+  const url = extractUrl(req.body?.url);
+  if (!url) {
+    return res.status(400).json({ error: 'الصق رابطًا صحيحًا يبدأ بـ http أو https.' });
   }
+  const audioFormat = req.body.format || 'mp3';
+  if (!AUDIO_FORMATS.includes(audioFormat)) {
+    return res.status(400).json({ error: 'صيغة الصوت غير مدعومة' });
+  }
+  const job = startJob('audio', job => runAudioJob(job, url, audioFormat));
+  res.status(202).json({ jobId: job.id, status: job.status });
 });
 
-// Get all downloaded files
-app.get('/api/files', async (req, res) => {
+// Download status and progress
+app.get('/api/jobs/:id', (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) {
+    return res.status(404).json({ error: 'Job not found' });
+  }
+  res.json(job);
+});
+
+// Is the server ready to download? (yt-dlp and ffmpeg installed)
+app.get('/api/health', async (req, res) => {
+  let version = null;
   try {
-    const videos = fs.readdirSync(VIDEOS_DIR).map(file => {
-      const filePath = path.join(VIDEOS_DIR, file);
-      const stats = fs.statSync(filePath);
+    version = await ensureYtDlp();
+  } catch {
+    // reported below
+  }
+  res.json({ ok: Boolean(version), ytDlp: version, ffmpeg: await hasFfmpeg() });
+});
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+function listFiles(dir, type, publicDir) {
+  return fs
+    .readdirSync(dir)
+    .filter(file => !isPartialFile(file) && !file.startsWith('.'))
+    .map(file => {
+      const stats = fs.statSync(path.join(dir, file));
       return {
         name: file,
-        type: 'video',
+        type,
         size: stats.size,
         date: stats.mtime,
-        path: `/downloads/videos/${file}`
+        path: `/downloads/${publicDir}/${encodeURIComponent(file)}`,
       };
-    });
+    })
+    .sort((a, b) => b.date - a.date);
+}
 
-    const audios = fs.readdirSync(AUDIOS_DIR).map(file => {
-      const filePath = path.join(AUDIOS_DIR, file);
-      const stats = fs.statSync(filePath);
-      return {
-        name: file,
-        type: 'audio',
-        size: stats.size,
-        date: stats.mtime,
-        path: `/downloads/audios/${file}`
-      };
-    });
-
+app.get('/api/files', (req, res) => {
+  try {
     res.json({
-      videos: videos.sort((a, b) => b.date - a.date),
-      audios: audios.sort((a, b) => b.date - a.date)
+      videos: listFiles(VIDEOS_DIR, 'video', 'videos'),
+      audios: listFiles(AUDIOS_DIR, 'audio', 'audios'),
     });
-
   } catch (error) {
     console.error('Error getting files:', error);
     res.status(500).json({ error: error.message });
@@ -570,9 +575,16 @@ app.get('/api/files', async (req, res) => {
 });
 
 // Delete file
-app.delete('/api/files/:type/:filename', async (req, res) => {
+app.delete('/api/files/:type/:filename', (req, res) => {
   try {
     const { type, filename } = req.params;
+    if (type !== 'video' && type !== 'audio') {
+      return res.status(400).json({ error: 'Invalid type' });
+    }
+    // Only a plain file name inside the downloads folder, never a path.
+    if (!filename || filename !== path.basename(filename) || filename.startsWith('.')) {
+      return res.status(400).json({ error: 'Invalid file name' });
+    }
     const dir = type === 'video' ? VIDEOS_DIR : AUDIOS_DIR;
     const filePath = path.join(dir, filename);
 
@@ -582,14 +594,24 @@ app.delete('/api/files/:type/:filename', async (req, res) => {
     } else {
       res.status(404).json({ error: 'File not found' });
     }
-
   } catch (error) {
     console.error('Error deleting file:', error);
     res.status(500).json({ error: error.message });
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
-  console.log('Supported platforms: YouTube, Facebook, Twitter/X, Instagram, TikTok, LinkedIn, Vimeo, and more!');
-});
+if (require.main === module) {
+  app.listen(PORT, async () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+    try {
+      console.log(`yt-dlp ${await ensureYtDlp()}: YouTube, Facebook, Instagram, TikTok, X and 1000+ other sites`);
+    } catch (error) {
+      console.warn(error.message);
+    }
+    if (!(await hasFfmpeg())) {
+      console.warn('ffmpeg not found: high-quality video (separate video and audio) and MP3 need it.');
+    }
+  });
+}
+
+module.exports = { app, extractUrl, formatSelector, friendlyError, detectPlatform, buildQualityOptions };

@@ -28,19 +28,35 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
+  // For the badge in the link box only: any site yt-dlp supports downloads,
+  // not just the ones named here.
   String _detectPlatform(String url) {
-    if (url.contains('youtube.com') || url.contains('youtu.be')) {
-      return 'YouTube';
-    } else if (url.contains('facebook.com') || url.contains('fb.com') || url.contains('fb.watch')) {
-      return 'Facebook';
-    } else if (url.contains('twitter.com') || url.contains('x.com')) {
-      return 'Twitter/X';
-    } else if (url.contains('instagram.com')) {
-      return 'Instagram';
-    } else if (url.contains('tiktok.com')) {
-      return 'TikTok';
-    } else if (url.contains('linkedin.com')) {
-      return 'LinkedIn';
+    final u = url.toLowerCase();
+    const names = {
+      'youtube.com': 'YouTube',
+      'youtu.be': 'YouTube',
+      'facebook.com': 'Facebook',
+      'fb.watch': 'Facebook',
+      'fb.com': 'Facebook',
+      'instagram.com': 'Instagram',
+      'tiktok.com': 'TikTok',
+      'twitter.com': 'Twitter/X',
+      'x.com': 'Twitter/X',
+      'snapchat.com': 'Snapchat',
+      'threads.net': 'Threads',
+      'linkedin.com': 'LinkedIn',
+      'vimeo.com': 'Vimeo',
+      'reddit.com': 'Reddit',
+      'pinterest.': 'Pinterest',
+      'pin.it': 'Pinterest',
+      'twitch.tv': 'Twitch',
+      'dailymotion.com': 'Dailymotion',
+      'soundcloud.com': 'SoundCloud',
+    };
+    for (final entry in names.entries) {
+      if (RegExp('(^|[/.])${RegExp.escape(entry.key)}').hasMatch(u)) {
+        return entry.value;
+      }
     }
     return 'منصة أخرى';
   }
@@ -488,12 +504,17 @@ class _HomeScreenState extends State<HomeScreen> {
                                     const SizedBox(width: 16),
                                     Expanded(
                                       child: Text(
-                                        'جاري التحميل...',
+                                        switch (provider.downloadStage) {
+                                          'processing' => 'جاري المعالجة...',
+                                          'downloading' => 'جاري التحميل...',
+                                          _ => 'جاري التحضير...',
+                                        },
                                         style: theme.textTheme.titleMedium?.copyWith(
                                           fontWeight: FontWeight.bold,
                                         ),
                                       ),
                                     ),
+                                    if (provider.downloadStage == 'downloading')
                                     Text(
                                       '${(provider.progress * 100).toStringAsFixed(0)}%',
                                       style: theme.textTheme.titleMedium?.copyWith(
@@ -504,14 +525,27 @@ class _HomeScreenState extends State<HomeScreen> {
                                   ],
                                 ),
                                 const SizedBox(height: 12),
-                                LinearPercentIndicator(
-                                  lineHeight: 8,
-                                  percent: provider.progress.clamp(0, 1),
-                                  backgroundColor: Colors.grey.shade200,
-                                  progressColor: theme.colorScheme.primary,
-                                  barRadius: const Radius.circular(4),
-                                  animation: true,
-                                ),
+                                if (provider.downloadStage == 'downloading')
+                                  LinearPercentIndicator(
+                                    lineHeight: 8,
+                                    percent: provider.progress.clamp(0, 1),
+                                    backgroundColor: Colors.grey.shade200,
+                                    progressColor: theme.colorScheme.primary,
+                                    barRadius: const Radius.circular(4),
+                                    animation: true,
+                                    animationDuration: 600,
+                                    animateFromLastPercent: true,
+                                  )
+                                else
+                                  // Size unknown yet, or converting after the download
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: LinearProgressIndicator(
+                                      minHeight: 8,
+                                      backgroundColor: Colors.grey.shade200,
+                                      color: theme.colorScheme.primary,
+                                    ),
+                                  ),
                               ],
                             ),
                           ),
@@ -641,7 +675,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         overflow: TextOverflow.ellipsis,
                       ),
                       const SizedBox(height: 8),
-                      if (video.durationSeconds != null)
+                      if ((video.durationSeconds ?? 0) > 0)
                         Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 12,
@@ -678,39 +712,70 @@ class _HomeScreenState extends State<HomeScreen> {
 
             const SizedBox(height: 20),
 
-            // Download Button
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton.icon(
-                onPressed: provider.downloading
-                    ? null
-                    : () {
-                        showDialog(
-                          context: context,
-                          builder: (context) => DownloadOptionsDialog(
-                            videoInfo: video,
-                            videoUrl: _urlController.text.trim(),
-                          ),
-                        );
-                      },
-                icon: const Icon(Icons.download_rounded),
-                label: const Text(
-                  'تحميل',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
+            // Download buttons: video (with quality choice) or audio only
+            Row(
+              children: [
+                if (video.hasVideo) ...[
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: provider.downloading
+                          ? null
+                          : () => _openDownloadOptions(context, video),
+                      icon: const Icon(Icons.download_rounded),
+                      label: const Text(
+                        'تحميل الفيديو',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                ],
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: provider.downloading
+                        ? null
+                        : () => provider.downloadAudio(
+                              url: _urlController.text.trim(),
+                            ),
+                    icon: const Icon(Icons.music_note_rounded),
+                    label: const Text(
+                      'صوت فقط MP3',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                    ),
                   ),
                 ),
-                style: ElevatedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 16),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                ),
-              ),
+              ],
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  void _openDownloadOptions(BuildContext context, VideoInfo video) {
+    showDialog(
+      context: context,
+      builder: (context) => DownloadOptionsDialog(
+        videoInfo: video,
+        videoUrl: _urlController.text.trim(),
       ),
     );
   }
