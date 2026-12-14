@@ -60,7 +60,7 @@ async function getVideoInfo(url) {
   try {
     ({ stdout } = await yt.execFileAsync(
       yt.YTDLP,
-      ['--dump-single-json', '--no-warnings', '--no-playlist', '--playlist-items', '1', ...yt.cookieArgs(), '--', url],
+      ['--dump-single-json', '--no-warnings', '--no-playlist', '--socket-timeout', '10', '--playlist-items', '1', ...yt.cookieArgs(), '--', url],
       { maxBuffer: 128 * 1024 * 1024, timeout: 2 * 60 * 1000 }
     ));
   } catch (error) {
