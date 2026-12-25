@@ -1,0 +1,80 @@
+# Builds the Android APK on GitHub, because building it needs the Android SDK.
+# Then installs it on an emulator and drives it against the real server.
+# The APK, the build log and the test screenshots go to a draft release: drafts are visible only to
+# people who can push to this repository.
+name: Android APK
+
+on:
+  push:
+    branches: ['claude/project-thread-uvvy28']
+    paths-ignore: ['backend/**', '**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+      - name: Test and build
+        shell: bash
+        run: |
+          set -o pipefail
+          {
+            flutter pub get &&
+            flutter test &&
+            flutter build apk --release
+          } 2>&1 | tee build.log
+      - name: Server tools for the end-to-end test
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install --quiet yt-dlp
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run the APK on an Android emulator against the real server
+        id: e2e
+        timeout-minutes: 25
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: bash .github/scripts/android-e2e.sh
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: video-downloader-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+      - name: Draft release with the APK and the build log
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          short=${GITHUB_SHA::7}
+          files=(build.log)
+          for f in e2e/*.png e2e/logcat.txt e2e/jobs.json server.log; do [ -f "$f" ] && files+=("$f"); done
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          if [ -f "$apk" ]; then
+            cp "$apk" "video-downloader-$short.apk"
+            files+=("video-downloader-$short.apk")
+          fi
+          gh release create "apk-$short" --draft --target "$GITHUB_SHA" \
+            --title "APK $short (${{ job.status }})" \
+            --notes "Built from $GITHUB_SHA on ${GITHUB_REF_NAME}." "${files[@]}"

@@ -54,3 +54,13 @@ test('explains yt-dlp errors in Arabic', () => {
   assert.match(friendlyError('ERROR: [youtube] x: Video unavailable'), /غير متاح/);
   assert.match(friendlyError('ERROR: something odd'), /something odd/);
 });
+
+test('every yt-dlp run can solve YouTube challenges with this Node', () => {
+  const { baseArgs } = require('../lib/ytdlp');
+  const args = baseArgs();
+  assert.deepStrictEqual(args.slice(0, 4), ['--js-runtimes', `node:${process.execPath}`, '--remote-components', 'ejs:github']);
+});
+
+test('explains YouTube challenge failures', () => {
+  assert.match(friendlyError('WARNING: [youtube] x: n challenge solving failed\nERROR: Requested format is not available'), /حدّث yt-dlp/);
+});

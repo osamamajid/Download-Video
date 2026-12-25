@@ -1,86 +1,58 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
+
 import 'providers/download_provider.dart';
 import 'providers/settings_provider.dart';
-import 'screens/home_screen.dart';
+import 'screens/app_shell.dart';
+import 'theme.dart';
 
 void main() {
-  runApp(const MyApp());
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const VideoDownloaderApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class VideoDownloaderApp extends StatelessWidget {
+  const VideoDownloaderApp({super.key, this.settings, this.downloads});
+
+  /// Tests pass their own providers; the app makes its own.
+  final SettingsProvider? settings;
+  final DownloadProvider Function(String serverUrl)? downloads;
 
   @override
   Widget build(BuildContext context) {
     return MultiProvider(
       providers: [
-        ChangeNotifierProvider(create: (_) => DownloadProvider()),
-        ChangeNotifierProvider(create: (_) => SettingsProvider()),
+        ChangeNotifierProvider<SettingsProvider>(create: (_) => settings ?? SettingsProvider()),
+        ChangeNotifierProxyProvider<SettingsProvider, DownloadProvider>(
+          create: (ctx) {
+            final url = ctx.read<SettingsProvider>().serverUrl;
+            return downloads?.call(url) ?? DownloadProvider(serverUrl: url);
+          },
+          update: (_, s, d) {
+            d!.notificationsEnabled = s.notifications;
+            // Not during build: changing the server refreshes and notifies.
+            if (s.loaded && s.serverUrl != d.serverUrl) Future.microtask(() => d.setServerUrl(s.serverUrl));
+            return d;
+          },
+        ),
       ],
       child: Consumer<SettingsProvider>(
-        builder: (context, settings, _) {
-          return MaterialApp(
-            title: 'تحميل الفيديوهات',
-            debugShowCheckedModeBanner: false,
-            theme: ThemeData(
-              primarySwatch: Colors.blue,
-              useMaterial3: true,
-              colorScheme: ColorScheme.fromSeed(
-                seedColor: Colors.blue,
-                brightness: Brightness.light,
-              ),
-              appBarTheme: const AppBarTheme(
-                centerTitle: true,
-                elevation: 0,
-              ),
-              cardTheme: CardThemeData(
-                elevation: 4,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                ),
-              ),
-              elevatedButtonTheme: ElevatedButtonThemeData(
-                style: ElevatedButton.styleFrom(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-              ),
-            ),
-            darkTheme: ThemeData(
-              primarySwatch: Colors.blue,
-              useMaterial3: true,
-              colorScheme: ColorScheme.fromSeed(
-                seedColor: Colors.blue,
-                brightness: Brightness.dark,
-              ),
-              appBarTheme: const AppBarTheme(
-                centerTitle: true,
-                elevation: 0,
-              ),
-              cardTheme: CardThemeData(
-                elevation: 4,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                ),
-              ),
-              elevatedButtonTheme: ElevatedButtonThemeData(
-                style: ElevatedButton.styleFrom(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-              ),
-            ),
-            themeMode: settings.darkMode ? ThemeMode.dark : ThemeMode.light,
-            home: const HomeScreen(),
-          );
-        },
+        builder: (context, s, _) => MaterialApp(
+          title: 'تحميل الفيديوهات',
+          debugShowCheckedModeBanner: false,
+          theme: AppTheme.light(s.palette),
+          darkTheme: AppTheme.dark(s.palette),
+          themeMode: s.themeMode,
+          locale: const Locale('ar'),
+          supportedLocales: const [Locale('ar'), Locale('en')],
+          localizationsDelegates: const [
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
+          home: const AppShell(),
+        ),
       ),
     );
   }

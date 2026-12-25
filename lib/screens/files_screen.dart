@@ -1,482 +1,348 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
 import '../providers/download_provider.dart';
-import 'media_player_screen.dart';
+import '../utils/format.dart';
+import '../widgets/common.dart';
+import '../widgets/file_actions.dart';
 
+enum SortBy { date, name, size, type }
+
+extension on SortBy {
+  String get label => switch (this) {
+        SortBy.date => 'التاريخ',
+        SortBy.name => 'الاسم',
+        SortBy.size => 'الحجم',
+        SortBy.type => 'النوع',
+      };
+}
+
+/// «ملفاتي»: search, sort, filter, folders and every file on the server.
 class FilesScreen extends StatefulWidget {
   const FilesScreen({super.key});
 
   @override
-  State<FilesScreen> createState() => _FilesScreenState();
+  State<FilesScreen> createState() => FilesScreenState();
 }
 
-class _FilesScreenState extends State<FilesScreen>
-    with SingleTickerProviderStateMixin {
-  late TabController _tabController;
-  String _searchQuery = '';
+class FilesScreenState extends State<FilesScreen> {
+  final _search = TextEditingController();
+  String _query = '';
+  String _filter = 'all';
+  SortBy _sort = SortBy.date;
+  String? _folder;
+  bool _uploading = false;
 
-  @override
-  void initState() {
-    super.initState();
-    _tabController = TabController(length: 2, vsync: this);
-  }
+  static const _filters = [
+    ('all', 'الكل'),
+    ('video', 'فيديو'),
+    ('audio', 'صوت'),
+    ('image', 'صور'),
+    ('document', 'مستندات'),
+  ];
+
+  void openFolder(String name) => setState(() {
+        _folder = name;
+        _search.clear();
+        _query = '';
+      });
 
   @override
   void dispose() {
-    _tabController.dispose();
+    _search.dispose();
     super.dispose();
+  }
+
+  List<LibraryFile> _visible(List<LibraryFile> all) {
+    final q = _query.trim().toLowerCase();
+    final list = all.where((f) {
+      if (q.isEmpty && _folder != null && f.folder != _folder) return false;
+      if (q.isNotEmpty && !f.title.toLowerCase().contains(q) && !f.name.toLowerCase().contains(q)) return false;
+      return switch (_filter) {
+        'all' => true,
+        'document' => f.kind == 'pdf' || f.kind == 'document',
+        _ => f.kind == _filter,
+      };
+    }).toList();
+    int byField(LibraryFile a, LibraryFile b) => switch (_sort) {
+          SortBy.date => b.date.compareTo(a.date),
+          SortBy.name => a.title.compareTo(b.title),
+          SortBy.size => b.size.compareTo(a.size),
+          SortBy.type => a.kind == b.kind ? b.date.compareTo(a.date) : a.kind.compareTo(b.kind),
+        };
+    list.sort((a, b) => a.pinned == b.pinned ? byField(a, b) : (a.pinned ? -1 : 1));
+    return list;
+  }
+
+  Future<void> _chooseSort() async {
+    final picked = await showModalBottomSheet<SortBy>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text('ترتيب حسب', style: Theme.of(ctx).textTheme.titleLarge),
+            ),
+            for (final o in const [
+              (SortBy.date, 'التاريخ، الأحدث أولًا', Icons.schedule),
+              (SortBy.name, 'الاسم', Icons.sort_by_alpha),
+              (SortBy.size, 'الحجم، الأكبر أولًا', Icons.straighten),
+              (SortBy.type, 'النوع', Icons.category_outlined),
+            ])
+              ListTile(
+                leading: Icon(o.$3),
+                title: Text(o.$2),
+                trailing: _sort == o.$1 ? Icon(Icons.check, color: Theme.of(ctx).colorScheme.primary) : null,
+                selected: _sort == o.$1,
+                onTap: () => Navigator.pop(ctx, o.$1),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (picked != null) setState(() => _sort = picked);
+  }
+
+  Future<void> _upload() async {
+    final result = await FilePicker.platform.pickFiles(withData: true, allowMultiple: true);
+    if (result == null || !mounted) return;
+    setState(() => _uploading = true);
+    final provider = context.read<DownloadProvider>();
+    var count = 0;
+    for (final file in result.files) {
+      final bytes = file.bytes;
+      if (bytes == null) continue;
+      final ok = await guard(context, () => provider.upload(file.name, bytes, folder: _folder));
+      if (ok != null) count++;
+    }
+    if (!mounted) return;
+    setState(() => _uploading = false);
+    if (count > 0) showMessage(context, count == 1 ? 'رُفع الملف' : 'رُفع $count ملفات');
+  }
+
+  Future<void> _newFolder() async {
+    final name = await askText(context, title: 'مجلد جديد', hint: 'اسم المجلد', confirm: 'إنشاء');
+    if (name == null || !mounted) return;
+    await guard(context, () => context.read<DownloadProvider>().createFolder(name), done: 'أُنشئ المجلد «$name»');
+  }
+
+  Future<void> _folderMenu(String name) async {
+    final provider = context.read<DownloadProvider>();
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(leading: const Icon(Icons.edit_outlined), title: const Text('إعادة تسمية المجلد'), onTap: () => Navigator.pop(ctx, 'rename')),
+            ListTile(
+              leading: Icon(Icons.delete_outline, color: Theme.of(ctx).colorScheme.error),
+              title: const Text('حذف المجلد'),
+              subtitle: const Text('تبقى الملفات، وتخرج من المجلد فقط'),
+              onTap: () => Navigator.pop(ctx, 'delete'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (choice == 'rename') {
+      final to = await askText(context, title: 'إعادة تسمية المجلد', initial: name);
+      if (to == null || to == name || !mounted) return;
+      await guard(context, () => provider.renameFolder(name, to), done: 'تغيّر اسم المجلد');
+      if (_folder == name) setState(() => _folder = to);
+    } else if (choice == 'delete') {
+      final ok = await confirmAction(context, title: 'حذف المجلد؟', body: 'سيُحذف المجلد «$name» وتبقى ملفاته في «ملفاتي».');
+      if (!ok || !mounted) return;
+      await guard(context, () => provider.deleteFolder(name), done: 'حُذف المجلد');
+      if (_folder == name) setState(() => _folder = null);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<DownloadProvider>();
-    final theme = Theme.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final files = _visible(provider.files);
+    final searching = _query.trim().isNotEmpty;
+    final showFolders = _folder == null && !searching && _filter == 'all';
+    final loose = provider.files.where((f) => f.folder == null).length;
 
-    final videos = provider.files.where((f) => f.type == 'video').toList();
-    final audios = provider.files.where((f) => f.type == 'audio').toList();
-
-    final filteredVideos = videos.where((f) {
-      return f.name.toLowerCase().contains(_searchQuery.toLowerCase());
-    }).toList();
-
-    final filteredAudios = audios.where((f) {
-      return f.name.toLowerCase().contains(_searchQuery.toLowerCase());
-    }).toList();
-
-    return Scaffold(
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              theme.colorScheme.primary.withOpacity(0.1),
-              theme.colorScheme.secondary.withOpacity(0.05),
-            ],
-          ),
-        ),
-        child: SafeArea(
-          child: Column(
-            children: [
-              // App Bar
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                decoration: BoxDecoration(
-                  color: theme.scaffoldBackgroundColor,
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withOpacity(0.05),
-                      blurRadius: 10,
-                      offset: const Offset(0, 2),
-                    ),
-                  ],
-                ),
-                child: Row(
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.arrow_back_rounded),
-                      onPressed: () => Navigator.of(context).pop(),
-                    ),
-                    const SizedBox(width: 8),
-                    Icon(
-                      Icons.folder_rounded,
-                      color: theme.colorScheme.primary,
-                      size: 28,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        'المكتبة',
-                        style: theme.textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.bold,
-                          color: theme.colorScheme.primary,
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.refresh_rounded),
-                      onPressed: provider.refreshFiles,
-                      tooltip: 'تحديث',
-                    ),
-                  ],
-                ),
-              ),
-
-              // Search Bar
-              Container(
-                padding: const EdgeInsets.all(16),
-                color: theme.scaffoldBackgroundColor,
-                child: TextField(
-                  onChanged: (value) {
-                    setState(() {
-                      _searchQuery = value;
-                    });
-                  },
-                  decoration: InputDecoration(
-                    hintText: 'ابحث في الملفات...',
-                    prefixIcon: const Icon(Icons.search_rounded),
-                    suffixIcon: _searchQuery.isNotEmpty
-                        ? IconButton(
-                            icon: const Icon(Icons.clear_rounded),
-                            onPressed: () {
-                              setState(() {
-                                _searchQuery = '';
-                              });
-                            },
-                          )
-                        : null,
-                    filled: true,
-                    fillColor: Colors.grey.shade100,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide.none,
-                    ),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                  ),
-                ),
-              ),
-
-              // Tabs
-              Container(
-                color: theme.scaffoldBackgroundColor,
-                child: TabBar(
-                  controller: _tabController,
-                  labelColor: theme.colorScheme.primary,
-                  unselectedLabelColor: Colors.grey,
-                  indicatorColor: theme.colorScheme.primary,
-                  indicatorWeight: 3,
-                  tabs: [
-                    Tab(
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const Icon(Icons.videocam_rounded, size: 20),
-                          const SizedBox(width: 8),
-                          Text('فيديوهات (${videos.length})'),
-                        ],
-                      ),
-                    ),
-                    Tab(
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const Icon(Icons.music_note_rounded, size: 20),
-                          const SizedBox(width: 8),
-                          Text('صوتيات (${audios.length})'),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-
-              // Content
-              Expanded(
-                child: TabBarView(
-                  controller: _tabController,
-                  children: [
-                    _buildFilesList(
-                      context,
-                      filteredVideos,
-                      theme,
-                      provider,
-                      'فيديو',
-                    ),
-                    _buildFilesList(
-                      context,
-                      filteredAudios,
-                      theme,
-                      provider,
-                      'صوت',
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildFilesList(
-    BuildContext context,
-    List<DownloadedFile> files,
-    ThemeData theme,
-    DownloadProvider provider,
-    String typeLabel,
-  ) {
-    if (files.isEmpty) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              typeLabel == 'فيديو'
-                  ? Icons.videocam_off_rounded
-                  : Icons.music_off_rounded,
-              size: 80,
-              color: Colors.grey.shade400,
+    return PopScope(
+      canPop: _folder == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) setState(() => _folder = null);
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: _folder != null
+              ? IconButton(tooltip: 'رجوع', icon: const Icon(Icons.arrow_back), onPressed: () => setState(() => _folder = null))
+              : null,
+          title: Text(_folder ?? 'ملفاتي'),
+          actions: [
+            if (_folder != null)
+              IconButton(tooltip: 'خيارات المجلد', icon: const Icon(Icons.more_vert), onPressed: () => _folderMenu(_folder!)),
+            IconButton(
+              tooltip: 'رفع من الجهاز',
+              icon: _uploading
+                  ? const SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.upload_file),
+              onPressed: _uploading ? null : _upload,
             ),
-            const SizedBox(height: 16),
-            Text(
-              'لا توجد ملفات $typeLabel',
-              style: theme.textTheme.titleLarge?.copyWith(
-                color: Colors.grey.shade600,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              _searchQuery.isNotEmpty
-                  ? 'لا توجد نتائج للبحث'
-                  : 'ابدأ بتحميل $typeLabel',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: Colors.grey.shade500,
-              ),
-            ),
+            if (_folder == null)
+              IconButton(tooltip: 'مجلد جديد', icon: const Icon(Icons.create_new_folder_outlined), onPressed: _newFolder),
           ],
         ),
-      );
-    }
-
-    return RefreshIndicator(
-      onRefresh: provider.refreshFiles,
-      child: ListView.separated(
-        padding: const EdgeInsets.all(16),
-        itemBuilder: (context, index) {
-          final file = files[index];
-          return _buildFileCard(context, file, theme, provider);
-        },
-        separatorBuilder: (_, __) => const SizedBox(height: 12),
-        itemCount: files.length,
-      ),
-    );
-  }
-
-  Widget _buildFileCard(
-    BuildContext context,
-    DownloadedFile file,
-    ThemeData theme,
-    DownloadProvider provider,
-  ) {
-    final dateFormat = DateFormat('yyyy/MM/dd HH:mm');
-    final sizeInMB = file.size / (1024 * 1024);
-
-    return Card(
-      elevation: 4,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: () {
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => MediaPlayerScreen(file: file),
-            ),
-          );
-        },
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
-            children: [
-              // Icon
-              Container(
-                width: 56,
-                height: 56,
-                decoration: BoxDecoration(
-                  color: file.type == 'video'
-                      ? Colors.red.shade50
-                      : Colors.purple.shade50,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(
-                  file.type == 'video'
-                      ? Icons.videocam_rounded
-                      : Icons.music_note_rounded,
-                  color: file.type == 'video'
-                      ? Colors.red.shade700
-                      : Colors.purple.shade700,
-                  size: 28,
-                ),
-              ),
-              const SizedBox(width: 16),
-
-              // File Info
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      file.name,
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: file.type == 'video'
-                                ? Colors.red.shade100
-                                : Colors.purple.shade100,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Text(
-                            file.type == 'video' ? 'فيديو' : 'صوت',
-                            style: TextStyle(
-                              color: file.type == 'video'
-                                  ? Colors.red.shade700
-                                  : Colors.purple.shade700,
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
+        body: RefreshIndicator(
+          onRefresh: provider.refreshFiles,
+          child: CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: TextField(
+                    controller: _search,
+                    onChanged: (v) => setState(() => _query = v),
+                    decoration: InputDecoration(
+                      hintText: 'ابحث في ملفاتك',
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: _query.isEmpty
+                          ? null
+                          : IconButton(
+                              icon: const Icon(Icons.close),
+                              onPressed: () => setState(() {
+                                _search.clear();
+                                _query = '';
+                              }),
                             ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Icon(
-                          Icons.storage_rounded,
-                          size: 14,
-                          color: Colors.grey.shade600,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          '${sizeInMB.toStringAsFixed(2)} MB',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: Colors.grey.shade600,
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Icon(
-                          Icons.access_time_rounded,
-                          size: 14,
-                          color: Colors.grey.shade600,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          dateFormat.format(file.date),
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: Colors.grey.shade600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-
-              // Play Button
-              IconButton(
-                icon: Icon(
-                  file.type == 'video'
-                      ? Icons.play_circle_filled_rounded
-                      : Icons.play_circle_filled_rounded,
-                  color: theme.colorScheme.primary,
-                  size: 32,
-                ),
-                onPressed: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => MediaPlayerScreen(file: file),
-                    ),
-                  );
-                },
-                tooltip: 'تشغيل',
-              ),
-
-              // Actions
-              PopupMenuButton<String>(
-                icon: const Icon(Icons.more_vert_rounded),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                onSelected: (value) {
-                  if (value == 'delete') {
-                    _showDeleteDialog(context, file, provider, theme);
-                  } else if (value == 'share') {
-                    provider.shareFile(file);
-                  }
-                },
-                itemBuilder: (context) => [
-                  PopupMenuItem(
-                    value: 'share',
-                    child: const Row(
-                      children: [
-                        Icon(Icons.share_rounded, size: 20),
-                        SizedBox(width: 12),
-                        Text('مشاركة'),
-                      ],
                     ),
                   ),
-                  PopupMenuItem(
-                    value: 'delete',
-                    child: Row(
-                      children: [
-                        Icon(Icons.delete_rounded, size: 20, color: Colors.red),
-                        const SizedBox(width: 12),
-                        const Text('حذف', style: TextStyle(color: Colors.red)),
+                ),
+              ),
+              SliverToBoxAdapter(
+                child: SizedBox(
+                  height: 44,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    children: [
+                      ActionChip(
+                        avatar: const Icon(Icons.swap_vert, size: 18),
+                        label: Text(_sort.label),
+                        onPressed: _chooseSort,
+                      ),
+                      const SizedBox(width: 8),
+                      for (final f in _filters) ...[
+                        FilterChip(
+                          label: Text(f.$2),
+                          selected: _filter == f.$1,
+                          showCheckmark: false,
+                          onSelected: (_) => setState(() => _filter = f.$1),
+                        ),
+                        const SizedBox(width: 6),
                       ],
+                    ],
+                  ),
+                ),
+              ),
+              if (showFolders && (provider.folders.isNotEmpty || loose > 0))
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                  sliver: SliverGrid.count(
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 8,
+                    crossAxisSpacing: 8,
+                    childAspectRatio: 1.05,
+                    children: [
+                      for (final f in provider.folders)
+                        FolderCard(
+                          name: f.name,
+                          count: f.count,
+                          onTap: () => openFolder(f.name),
+                          onLongPress: () => _folderMenu(f.name),
+                        ),
+                    ],
+                  ),
+                ),
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                  child: Text(
+                    searching ? 'نتائج البحث‏ · ‏${files.length}' : (_folder != null ? countFiles(files.length) : 'كل الملفات‏ · ‏${files.length}'),
+                    style: text.titleSmall?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                ),
+              ),
+              if (!provider.filesLoaded && provider.loadingFiles)
+                const SliverFillRemaining(hasScrollBody: false, child: Center(child: CircularProgressIndicator()))
+              else if (files.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(32),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.folder_open, size: 56, color: scheme.outline),
+                          const SizedBox(height: 12),
+                          Text(
+                            searching ? 'لا شيء يطابق «$_query»' : 'لا توجد ملفات هنا بعد',
+                            style: text.titleMedium,
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                ],
-              ),
+                )
+              else
+                SliverList.builder(
+                  itemCount: files.length,
+                  itemBuilder: (context, i) => _FileRow(file: files[i]),
+                ),
+              const SliverToBoxAdapter(child: SizedBox(height: 24)),
             ],
           ),
         ),
       ),
     );
   }
+}
 
-  void _showDeleteDialog(
-    BuildContext context,
-    DownloadedFile file,
-    DownloadProvider provider,
-    ThemeData theme,
-  ) {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
-        ),
-        title: const Text('حذف الملف'),
-        content: Text('هل أنت متأكد من حذف "${file.name}"؟'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('إلغاء'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              provider.deleteFile(file);
-              Navigator.of(context).pop();
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('تم حذف الملف'),
-                  duration: Duration(seconds: 2),
-                ),
-              );
-            },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
-            ),
-            child: const Text('حذف'),
-          ),
+class _FileRow extends StatelessWidget {
+  const _FileRow({required this.file});
+  final LibraryFile file;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final f = file;
+    final meta = [
+      f.ext.toUpperCase(),
+      if (f.duration != null && f.duration! > 0) formatClock(f.duration!),
+      formatBytes(f.size),
+      formatDate(f.date),
+    ].join('‏ · ‏');
+    return ListTile(
+      leading: FileThumb(file: f, size: 52),
+      minVerticalPadding: 10,
+      title: Row(
+        children: [
+          if (f.pinned) ...[Icon(Icons.push_pin, size: 16, color: scheme.primary), const SizedBox(width: 4)],
+          Expanded(child: Text(f.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
         ],
       ),
+      subtitle: Text(meta, maxLines: 1, overflow: TextOverflow.ellipsis),
+      trailing: IconButton(tooltip: 'خيارات', icon: const Icon(Icons.more_vert), onPressed: () => showFileActions(context, f)),
+      onTap: () => openFile(context, f),
+      onLongPress: () => showFileActions(context, f),
     );
   }
 }
