@@ -299,7 +299,12 @@ class ToolTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final text = Theme.of(context).textTheme;
+    final theme = Theme.of(context);
+    final text = theme.textTheme;
+    final dark = theme.brightness == Brightness.dark;
+    // Tonal tile: a soft wash of the tool's colour with the icon in full colour.
+    final ink = dark ? Color.lerp(color, Colors.white, 0.35)! : color;
+    final wash = Color.alphaBlend(color.withValues(alpha: dark ? 0.24 : 0.13), theme.colorScheme.surface);
     return SizedBox(
       width: 76,
       child: InkWell(
@@ -312,8 +317,8 @@ class ToolTile extends StatelessWidget {
               Container(
                 width: 54,
                 height: 54,
-                decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(18)),
-                child: Icon(icon, color: Colors.white, size: 26),
+                decoration: BoxDecoration(color: wash, borderRadius: BorderRadius.circular(18)),
+                child: Icon(icon, color: ink, size: 26),
               ),
               const SizedBox(height: 6),
               Text(label, maxLines: 2, textAlign: TextAlign.center, style: text.labelMedium, overflow: TextOverflow.ellipsis),

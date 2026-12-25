@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../providers/download_provider.dart';
 import '../providers/settings_provider.dart';
+import '../theme.dart';
 import '../widgets/common.dart';
 
 class SettingsScreen extends StatelessWidget {
@@ -124,6 +125,18 @@ class SettingsScreen extends StatelessWidget {
               onSelectionChanged: (v) => s.setThemeMode(v.first),
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Text('لون التطبيق', style: text.titleSmall),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+            child: Wrap(
+              spacing: 4,
+              runSpacing: 8,
+              children: [for (final p in AppTheme.palettes) _PaletteSwatch(palette: p, selected: s.palette == p.id, onTap: () => s.setPalette(p.id))],
+            ),
+          ),
           const _Header('حول التطبيق'),
           ListTile(
             leading: const Icon(Icons.info_outline),
@@ -147,4 +160,54 @@ class _Header extends StatelessWidget {
         child: Text(title,
             style: Theme.of(context).textTheme.titleSmall?.copyWith(color: Theme.of(context).colorScheme.primary)),
       );
+}
+
+/// A round colour swatch with its name; the chosen one carries a check mark.
+class _PaletteSwatch extends StatelessWidget {
+  const _PaletteSwatch({required this.palette, required this.selected, required this.onTap});
+  final AppPalette palette;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = ColorScheme.fromSeed(
+      seedColor: palette.seed,
+      brightness: theme.brightness,
+      dynamicSchemeVariant: DynamicSchemeVariant.fidelity,
+    );
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: 'لون ${palette.name}',
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: onTap,
+        child: SizedBox(
+          width: 64,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Column(
+              children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 200),
+                  width: 44,
+                  height: 44,
+                  decoration: BoxDecoration(
+                    color: scheme.primary,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: selected ? theme.colorScheme.onSurface : Colors.transparent, width: 2.5),
+                  ),
+                  child: selected ? Icon(Icons.check, color: scheme.onPrimary, size: 22) : null,
+                ),
+                const SizedBox(height: 4),
+                ExcludeSemantics(child: Text(palette.name, style: theme.textTheme.labelMedium)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

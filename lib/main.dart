@@ -41,8 +41,8 @@ class VideoDownloaderApp extends StatelessWidget {
         builder: (context, s, _) => MaterialApp(
           title: 'تحميل الفيديوهات',
           debugShowCheckedModeBanner: false,
-          theme: AppTheme.light(),
-          darkTheme: AppTheme.dark(),
+          theme: AppTheme.light(s.palette),
+          darkTheme: AppTheme.dark(s.palette),
           themeMode: s.themeMode,
           locale: const Locale('ar'),
           supportedLocales: const [Locale('ar'), Locale('en')],

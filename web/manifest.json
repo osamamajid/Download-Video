@@ -4,7 +4,7 @@
     "start_url": ".",
     "display": "standalone",
     "background_color": "#FFF8F6",
-    "theme_color": "#E8481F",
+    "theme_color": "#2563EB",
     "description": "تحميل الفيديوهات والصوت والملفات",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,

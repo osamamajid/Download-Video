@@ -175,5 +175,16 @@ void main() {
     expect(find.text('http://server.test'), findsOneWidget);
     expect(find.text('متصل'), findsOneWidget);
     expect(find.text('إزالة الخلفية بالذكاء الاصطناعي'), findsOneWidget);
+
+    // Picking a colour recolours the whole app.
+    final before = Theme.of(tester.element(find.text('متصل'))).colorScheme.primary;
+    final violet = find.text('بنفسجي');
+    await tester.scrollUntilVisible(violet, 200, scrollable: find.byType(Scrollable).first);
+    await tester.drag(find.byType(Scrollable).first, const Offset(0, -200));
+    await tester.pumpAndSettle();
+    await tester.tap(violet);
+    await tester.pumpAndSettle();
+    final after = Theme.of(tester.element(violet)).colorScheme.primary;
+    expect(after, isNot(before));
   });
 }

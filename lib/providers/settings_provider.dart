@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../theme.dart';
+
 /// The server address the app starts with, before the user changes it.
 String defaultServerUrl() {
   if (kIsWeb) {
@@ -22,6 +24,7 @@ class SettingsProvider extends ChangeNotifier {
   static const _keyAutoDetect = 'auto_detect_links';
   static const _keyAudioFormat = 'audio_format';
   static const _keyNotify = 'notifications';
+  static const _keyPalette = 'palette';
 
   String _serverUrl = defaultServerUrl();
   String _defaultQuality = 'best';
@@ -29,6 +32,7 @@ class SettingsProvider extends ChangeNotifier {
   bool _autoDetectLinks = true;
   String _audioFormat = 'mp3';
   bool _notifications = true;
+  String _palette = AppTheme.defaultPalette;
   bool _loaded = false;
 
   String get serverUrl => _serverUrl;
@@ -37,6 +41,7 @@ class SettingsProvider extends ChangeNotifier {
   bool get autoDetectLinks => _autoDetectLinks;
   String get audioFormat => _audioFormat;
   bool get notifications => _notifications;
+  String get palette => _palette;
   bool get loaded => _loaded;
 
   SettingsProvider() {
@@ -54,6 +59,7 @@ class SettingsProvider extends ChangeNotifier {
     _autoDetectLinks = prefs.getBool(_keyAutoDetect) ?? true;
     _audioFormat = prefs.getString(_keyAudioFormat) ?? 'mp3';
     _notifications = prefs.getBool(_keyNotify) ?? true;
+    _palette = prefs.getString(_keyPalette) ?? AppTheme.defaultPalette;
     _loaded = true;
     notifyListeners();
   }
@@ -95,5 +101,11 @@ class SettingsProvider extends ChangeNotifier {
     _notifications = value;
     notifyListeners();
     (await SharedPreferences.getInstance()).setBool(_keyNotify, value);
+  }
+
+  Future<void> setPalette(String id) async {
+    _palette = id;
+    notifyListeners();
+    (await SharedPreferences.getInstance()).setString(_keyPalette, id);
   }
 }
