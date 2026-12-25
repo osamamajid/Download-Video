@@ -12,7 +12,7 @@ const { pipeline } = require('stream/promises');
 
 const library = require('./library');
 const media = require('./media');
-const { YTDLP, cookieArgs, YtDlpError, ensureYtDlp, formatSelector } = require('./ytdlp');
+const { YTDLP, baseArgs, YtDlpError, ensureYtDlp, formatSelector } = require('./ytdlp');
 
 const MAX_ACTIVE = Math.max(1, parseInt(process.env.MAX_ACTIVE_DOWNLOADS || '2', 10) || 2);
 const FINISHED_TTL_MS = 24 * 60 * 60 * 1000;
@@ -238,7 +238,7 @@ function runYtDlp(job, ctl, args, streamCount) {
       '--continue',
       '--progress-template',
       PROGRESS_TEMPLATE,
-      ...cookieArgs(),
+      ...baseArgs(),
       ...args,
     ]);
     ctl.onStop(() => child.kill('SIGTERM'));

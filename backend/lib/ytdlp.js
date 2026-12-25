@@ -24,6 +24,35 @@ function cookieArgs() {
   return [];
 }
 
+// Options every yt-dlp run gets. YouTube now needs a JavaScript runtime to
+// solve its player challenges, otherwise downloads fail or only images come
+// back. yt-dlp looks for Deno by default; the server already runs on Node, so
+// point yt-dlp at that one. The challenge scripts (yt-dlp-ejs) ship inside the
+// yt-dlp.exe / standalone builds; a plain "pip install yt-dlp" lacks them, so
+// let yt-dlp fetch them from its GitHub releases when they are missing.
+function baseArgs() {
+  return [
+    '--js-runtimes', `node:${process.execPath}`,
+    '--remote-components', 'ejs:github',
+    ...cookieArgs(),
+  ];
+}
+
+// Sites change all the time and an old yt-dlp is the most common reason a
+// link stops downloading, so update it when the server starts. Works for the
+// standalone yt-dlp / yt-dlp.exe; a pip install says to use pip and is left
+// alone. Set YTDLP_AUTO_UPDATE=0 to turn this off.
+async function updateYtDlp() {
+  if (process.env.YTDLP_AUTO_UPDATE === '0') return null;
+  try {
+    const { stdout } = await execFileAsync(YTDLP, ['-U'], { timeout: 2 * 60 * 1000 });
+    ytDlpVersion = null;
+    return stdout.trim().split('\n').pop();
+  } catch (error) {
+    return `yt-dlp update skipped: ${String(error.stderr || error.message).trim().split('\n').pop()}`;
+  }
+}
+
 
 // Apps share text like "Watch this! https://vm.tiktok.com/abc/", so take the
 // first link out of whatever was pasted. Only http(s) links are accepted.
@@ -84,6 +113,7 @@ function friendlyError(stderr) {
   const lastLine = text.trim().split('\n').filter(Boolean).pop() || '';
   const rules = [
     [/Unsupported URL/i, 'هذا الرابط غير مدعوم. انسخ رابط الفيديو نفسه وليس رابط الصفحة الرئيسية أو الحساب.'],
+    [/JavaScript runtime|challenge solving|n challenge|Requested format is not available|Only images are available/i, 'يوتيوب غيّر طريقة عمله. حدّث yt-dlp (أعد تشغيل الخادم أو نفّذ yt-dlp -U) وتأكد أن Node.js مثبت، ثم حاول مرة أخرى.'],
     [/Sign in to confirm you.?re not a bot/i, 'يوتيوب طلب التحقق. شغّل الخادم مع ملف كوكيز (YTDLP_COOKIES) أو حدّث yt-dlp بالأمر: yt-dlp -U'],
     [/private|login required|log in|sign in|cookies|authentication|age.?restricted|inappropriate for some users|confirm your age/i, 'هذا الفيديو خاص أو يحتاج تسجيل دخول. يمكن تحميله فقط إذا شغّلت الخادم مع كوكيز حسابك (YTDLP_COOKIES).'],
     [/Video unavailable|has been removed|not available|HTTP Error 404|does not exist|deleted/i, 'الفيديو غير متاح أو تم حذفه.'],
@@ -197,6 +227,8 @@ function formatSelector(quality) {
 module.exports = {
   YTDLP,
   cookieArgs,
+  baseArgs,
+  updateYtDlp,
   extractUrl,
   detectPlatform,
   friendlyError,

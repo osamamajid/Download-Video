@@ -60,7 +60,7 @@ async function getVideoInfo(url) {
   try {
     ({ stdout } = await yt.execFileAsync(
       yt.YTDLP,
-      ['--dump-single-json', '--no-warnings', '--no-playlist', '--socket-timeout', '10', '--playlist-items', '1', ...yt.cookieArgs(), '--', url],
+      ['--dump-single-json', '--no-warnings', '--no-playlist', '--socket-timeout', '10', '--playlist-items', '1', ...yt.baseArgs(), '--', url],
       { maxBuffer: 128 * 1024 * 1024, timeout: 2 * 60 * 1000 }
     ));
   } catch (error) {
@@ -385,6 +385,8 @@ if (require.main === module) {
       console.log('On your phone (same Wi-Fi), put this in Settings > Server address:');
       lan.forEach((u) => console.log(`  ${u}`));
     }
+    const update = await yt.updateYtDlp();
+    if (update) console.log(update);
     try {
       console.log(`yt-dlp ${await yt.ensureYtDlp()}: YouTube, Facebook, Instagram, TikTok, X and 1000+ other sites`);
     } catch (error) {
